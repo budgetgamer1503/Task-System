@@ -1,6 +1,4 @@
 {
-    "ui_defs": [
-        "ui/server_form.json",
-        "ui/custom_form.json"
-    ]
+    "$schema": "https://kalmemarq.github.io/Bugrock-JSON-UI-Schemas/ui_defs.schema.json",
+    "ui_defs": ["ui/task_noticeboard.json", "ui/server_form.json"]
 }

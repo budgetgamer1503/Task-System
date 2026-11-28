@@ -6,8 +6,8 @@
         ]
     },
     "header": {
-        "name": "Task System",
-        "description": "Quest Engine v3.5.2 - Player-hunt bounties and guided bounty setup",
+        "name": "Task System v4.0.0",
+        "description": "Quest Engine v4.0.0 - Minecraft Noticeboard",
         "min_engine_version": [
             1,
             26,
@@ -15,9 +15,9 @@
         ],
         "uuid": "1d6a808a-004a-4498-95fd-dfa7b0eccef2",
         "version": [
-            3,
-            5,
-            2
+            4,
+            2,
+            5
         ]
     },
     "modules": [
@@ -25,9 +25,9 @@
             "type": "data",
             "uuid": "5840df1c-b9c3-43dc-ae96-e77ff802bdac",
             "version": [
-                3,
-                5,
-                2
+                4,
+                2,
+                5
             ]
         },
         {
@@ -36,9 +36,9 @@
             "uuid": "f1c14da7-e251-443d-930c-75705e367707",
             "entry": "scripts/main.js",
             "version": [
-                3,
-                5,
-                2
+                4,
+                2,
+                5
             ]
         }
     ],
@@ -46,9 +46,9 @@
         {
             "uuid": "ed39d6b4-99ea-41e3-b9fb-96eade27e6a5",
             "version": [
-                3,
-                5,
-                2
+                4,
+                2,
+                5
             ]
         },
         {

@@ -46,7 +46,7 @@ export class BackupManager {
         const chunks = [];
         for (let i = 0; i < payload.length; i += CONFIG.BACKUP_CHUNK_SIZE) chunks.push(payload.slice(i, i + CONFIG.BACKUP_CHUNK_SIZE));
         chunks.forEach((chunk, index) => world.setDynamicProperty(`ts_backup_${id}_${index}`, chunk));
-        this.meta.unshift({ id, label: String(label).slice(0, 50), createdAt: Date.now(), chunks: chunks.length, bytes: payload.length });
+        this.meta.unshift({ id, label: String(label || 'Manual Backup'), createdAt: Date.now(), chunks: chunks.length, bytes: payload.length });
         while (this.meta.length > CONFIG.MAX_BACKUPS) this.delete(this.meta[this.meta.length - 1].id, false);
         this.saveMeta();
         return this.meta[0];

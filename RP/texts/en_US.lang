@@ -1,6 +1,6 @@
 item.ads:vanilla_quest.name=§6Quest Book
-item.ads:vanilla_quest.tooltip=§7Right-click to open Quest System v3.0§d§oPoints • Shop • Repeatable • Timed§7§oCreative/Admin: Create & manage quests§7§oSurvival: View quests, shop & leaderboard
-ads.ui.quest_log.title=§6§lQuest Log §r§7v3.0
+item.ads:vanilla_quest.tooltip=§7Right-click to open Quest System v4.0.0§d§oPoints • Shop • Repeatable • Timed§7§oCreative/Admin: Create & manage quests§7§oSurvival: View quests, shop & leaderboard
+ads.ui.quest_log.title=§6§lQuest Log §r§7v4.0.0
 ads.ui.quest_log.body=§7Use /tag @s add admin to manage quests.§d§lPoints: §f%1 §8| §a§lCompleted: §f%2/%3§7Progress: %4 §f%5%%§e🏆 Achievements: §f%6/%7
 ads.ui.quest_log.streak= §8| §6🔥 %1-day streak
 ads.ui.prefix.locked=§8[Locked] 
@@ -99,7 +99,7 @@ ads.ui.admin_shop.edit_item_body=§fPrice: §d%1 points§fCommands: §7%2§fIcon
 ads.ui.admin_shop.btn_edit=§eEdit
 ads.ui.admin_shop.btn_delete=§cDelete
 ads.ui.admin_shop.deleted=§c[Quest Shop] Deleted: §f%1
-ads.ui.admin.main.title=§d§lQuest System §ev3.0 §a(Admin)
+ads.ui.admin.main.title=§d§lQuest System §ev4.0.0 §a(Admin)
 ads.ui.admin.main.body=§2Control Panel
 ads.ui.admin.main.btn_create=§aCreate Quest
 ads.ui.admin.main.btn_manage=§bManage Quests

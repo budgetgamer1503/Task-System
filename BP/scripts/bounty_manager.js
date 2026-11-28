@@ -1,5 +1,6 @@
 import { world } from '@minecraft/server';
 import { CONFIG } from './config.js';
+import { writeChunkedProperty, readChunkedProperty } from './utils.js';
 
 export class BountyManager {
     constructor(db) {
@@ -9,13 +10,13 @@ export class BountyManager {
 
     load() {
         try {
-            const raw = world.getDynamicProperty(CONFIG.DB_KEY_BOUNTIES);
+            const raw = readChunkedProperty(CONFIG.DB_KEY_BOUNTIES);
             if (raw) JSON.parse(raw).forEach(bounty => this.bounties.set(bounty.id, bounty));
         } catch (e) { console.warn('[QuestSystem] Bounty load error:', e); }
     }
 
     save() {
-        world.setDynamicProperty(CONFIG.DB_KEY_BOUNTIES, JSON.stringify(Array.from(this.bounties.values())));
+        writeChunkedProperty(CONFIG.DB_KEY_BOUNTIES, JSON.stringify(Array.from(this.bounties.values())), CONFIG.DB_CHUNK_SIZE);
     }
 
     create(player, values) {
@@ -40,8 +41,8 @@ export class BountyManager {
             id: `bounty_${Date.now().toString(36)}`,
             creatorId: player.id,
             creatorName: player.name,
-            name: String(values.name || 'Player Bounty').slice(0, 60),
-            desc: String(values.desc || '').slice(0, 300),
+            name: String(values.name || 'Player Bounty'),
+            desc: String(values.desc || ''),
             type,
             target,
             targetId,

@@ -1,6 +1,7 @@
 import { world } from '@minecraft/server';
 import { CONFIG, TYPES } from './config.js';
 import { getObjectives, getPrerequisites, questFolder, stripFormatting } from './objective_utils.js';
+import { writeChunkedProperty, readChunkedProperty, deleteChunkedProperty } from './utils.js';
 
 export class Database {
     constructor() {
@@ -8,7 +9,12 @@ export class Database {
         this.playerData = new Map();
         this.shop = new Map();
         this.chains = new Map();
-        this.serverProgress = { progress: {}, objectiveProgress: {}, completed: [] };
+        this.serverProgress = {
+            progress: {},
+            objectiveProgress: {},
+            completed: [],
+            worldRules: { creativeQuests: true, allowDailyReset: true, enableLeaderboard: true }
+        };
         this.indices = {
             block: new Map(), mob: new Map(), craft: new Map(), place: new Map(),
             use: new Map(), fish: new Map()
@@ -56,14 +62,14 @@ export class Database {
 
     loadTasks() {
         try {
-            let rawTasks = world.getDynamicProperty(CONFIG.DB_KEY_TASKS);
+            let rawTasks = readChunkedProperty(CONFIG.DB_KEY_TASKS);
             let migrated = false;
             if (!rawTasks) {
-                rawTasks = world.getDynamicProperty(CONFIG.DB_KEY_TASKS_V25);
+                rawTasks = readChunkedProperty(CONFIG.DB_KEY_TASKS_V25);
                 if (rawTasks) migrated = true;
             }
             if (!rawTasks) {
-                rawTasks = world.getDynamicProperty(CONFIG.DB_KEY_TASKS_OLD);
+                rawTasks = readChunkedProperty(CONFIG.DB_KEY_TASKS_OLD);
                 if (rawTasks) migrated = true;
             }
             if (rawTasks) {
@@ -73,15 +79,15 @@ export class Database {
                     this.tasks.set(task.id, task);
                 });
                 this.rebuildIndices();
-                if (migrated) this.saveTasks();
+                if (migrated || !world.getDynamicProperty(`${CONFIG.DB_KEY_TASKS}_chunks`)) this.saveTasks();
             }
         } catch (e) { console.warn('DB Load Error (tasks):', e); }
     }
 
     loadShop() {
         try {
-            let rawShop = world.getDynamicProperty(CONFIG.DB_KEY_SHOP);
-            if (!rawShop) rawShop = world.getDynamicProperty(CONFIG.DB_KEY_SHOP_V25);
+            let rawShop = readChunkedProperty(CONFIG.DB_KEY_SHOP);
+            if (!rawShop) rawShop = readChunkedProperty(CONFIG.DB_KEY_SHOP_V25);
             if (rawShop) {
                 const parsed = JSON.parse(rawShop);
                 parsed.forEach(item => {
@@ -90,23 +96,26 @@ export class Database {
                     if (!Number.isFinite(Number(item.order))) item.order = 0;
                     this.shop.set(item.id, item);
                 });
-                if (!world.getDynamicProperty(CONFIG.DB_KEY_SHOP)) this.saveShop();
+                if (!world.getDynamicProperty(`${CONFIG.DB_KEY_SHOP}_chunks`)) this.saveShop();
             }
         } catch (e) { console.warn('DB Load Error (shop):', e); }
     }
 
     loadChains() {
         try {
-            const raw = world.getDynamicProperty(CONFIG.DB_KEY_CHAINS);
+            const raw = readChunkedProperty(CONFIG.DB_KEY_CHAINS);
             if (raw) JSON.parse(raw).forEach(chain => this.chains.set(chain.id, chain));
         } catch (e) { console.warn('DB Load Error (chains):', e); }
     }
 
     loadServerProgress() {
         try {
-            const raw = world.getDynamicProperty(CONFIG.DB_KEY_SERVER_PROGRESS);
+            const raw = readChunkedProperty(CONFIG.DB_KEY_SERVER_PROGRESS);
             if (raw) this.serverProgress = { ...this.serverProgress, ...JSON.parse(raw) };
         } catch (e) { console.warn('DB Load Error (server progress):', e); }
+        if (!this.serverProgress.worldRules) {
+            this.serverProgress.worldRules = { creativeQuests: true, allowDailyReset: true, enableLeaderboard: true };
+        }
     }
 
     addIndex(map, key, taskId, objectiveIndex) {
@@ -136,20 +145,20 @@ export class Database {
     }
 
     saveTasks() {
-        world.setDynamicProperty(CONFIG.DB_KEY_TASKS, JSON.stringify(Array.from(this.tasks.values())));
+        writeChunkedProperty(CONFIG.DB_KEY_TASKS, JSON.stringify(Array.from(this.tasks.values())), CONFIG.DB_CHUNK_SIZE);
         this.rebuildIndices();
     }
 
     saveShop() {
-        world.setDynamicProperty(CONFIG.DB_KEY_SHOP, JSON.stringify(Array.from(this.shop.values())));
+        writeChunkedProperty(CONFIG.DB_KEY_SHOP, JSON.stringify(Array.from(this.shop.values())), CONFIG.DB_CHUNK_SIZE);
     }
 
     saveChains() {
-        world.setDynamicProperty(CONFIG.DB_KEY_CHAINS, JSON.stringify(Array.from(this.chains.values())));
+        writeChunkedProperty(CONFIG.DB_KEY_CHAINS, JSON.stringify(Array.from(this.chains.values())), CONFIG.DB_CHUNK_SIZE);
     }
 
     saveServerProgress() {
-        world.setDynamicProperty(CONFIG.DB_KEY_SERVER_PROGRESS, JSON.stringify(this.serverProgress));
+        writeChunkedProperty(CONFIG.DB_KEY_SERVER_PROGRESS, JSON.stringify(this.serverProgress), CONFIG.DB_CHUNK_SIZE);
     }
 
     createDefaultPlayerData() {
@@ -162,7 +171,9 @@ export class Database {
             },
             points: 0, repeatCooldowns: {}, achievements: [], chainsCompleted: [], everCompleted: [],
             partyId: null, bountyProgress: {}, completedBounties: [], pendingRewardCommands: [], pendingCompletionTasks: [],
-            streak: { lastCompletionDay: null, currentStreak: 0, bestStreak: 0 }
+            streak: { lastCompletionDay: null, currentStreak: 0, bestStreak: 0 },
+            settings: { showHud: true, autoTrack: true, showWaypointDistance: true, soundEffects: true, shareLocation: false },
+            purchasedShopItems: []
         };
     }
 
@@ -172,7 +183,6 @@ export class Database {
         if (!data.objectiveProgress) data.objectiveProgress = {};
         if (!Array.isArray(data.completed)) data.completed = [];
         if (!Array.isArray(data.activeQuests)) data.activeQuests = [];
-        if (data.activeQuests.length > CONFIG.MAX_ACTIVE_QUESTS) data.activeQuests = data.activeQuests.slice(0, CONFIG.MAX_ACTIVE_QUESTS);
         if (data.points === undefined) data.points = 0;
         if (!data.repeatCooldowns) data.repeatCooldowns = {};
         if (!data.stats) data.stats = {};
@@ -191,6 +201,11 @@ export class Database {
         if (!Array.isArray(data.everCompleted)) data.everCompleted = [];
         if (!Array.isArray(data.pendingRewardCommands)) data.pendingRewardCommands = [];
         if (!Array.isArray(data.pendingCompletionTasks)) data.pendingCompletionTasks = [];
+        if (!data.settings || typeof data.settings !== 'object') {
+            data.settings = { showHud: true, autoTrack: true, showWaypointDistance: true, soundEffects: true };
+        }
+        data.settings.shareLocation ??= false;
+        if (!Array.isArray(data.purchasedShopItems)) data.purchasedShopItems = [];
         return data;
     }
 
@@ -198,9 +213,9 @@ export class Database {
         if (!this.playerData.has(uuid)) {
             let data;
             try {
-                let raw = world.getDynamicProperty(`${CONFIG.DB_KEY_PLAYERS}_${uuid}`)
-                    || world.getDynamicProperty(`${CONFIG.DB_KEY_PLAYERS_V25}_${uuid}`)
-                    || world.getDynamicProperty(`${CONFIG.DB_KEY_PLAYERS_OLD}_${uuid}`);
+                let raw = readChunkedProperty(`${CONFIG.DB_KEY_PLAYERS}_${uuid}`)
+                    || readChunkedProperty(`${CONFIG.DB_KEY_PLAYERS_V25}_${uuid}`)
+                    || readChunkedProperty(`${CONFIG.DB_KEY_PLAYERS_OLD}_${uuid}`);
                 data = raw ? JSON.parse(raw) : this.createDefaultPlayerData();
             } catch (e) {
                 console.warn(`Player data load failed for ${uuid}:`, e);
@@ -213,7 +228,7 @@ export class Database {
 
     savePlayer(uuid) {
         const data = this.playerData.get(uuid);
-        if (data) world.setDynamicProperty(`${CONFIG.DB_KEY_PLAYERS}_${uuid}`, JSON.stringify(data));
+        if (data) writeChunkedProperty(`${CONFIG.DB_KEY_PLAYERS}_${uuid}`, JSON.stringify(data), CONFIG.DB_CHUNK_SIZE);
     }
 
     markDirty(uuid) { this.saveDirty.add(uuid); }
@@ -225,7 +240,7 @@ export class Database {
 
     resetPlayer(uuid) {
         this.playerData.delete(uuid);
-        world.setDynamicProperty(`${CONFIG.DB_KEY_PLAYERS}_${uuid}`, undefined);
+        deleteChunkedProperty(`${CONFIG.DB_KEY_PLAYERS}_${uuid}`);
     }
 
     snapshotInventory(player) {
@@ -277,6 +292,9 @@ export class Database {
         this.chains.clear();
         (snapshot.chains || []).forEach(chain => this.chains.set(chain.id, chain));
         this.serverProgress = snapshot.serverProgress || { progress: {}, objectiveProgress: {}, completed: [] };
+        if (!this.serverProgress.worldRules) {
+            this.serverProgress.worldRules = { creativeQuests: true, allowDailyReset: true, enableLeaderboard: true };
+        }
         if (Array.isArray(snapshot.players)) {
             for (const [id, raw] of snapshot.players) {
                 const data = this.ensurePlayerFields(raw);

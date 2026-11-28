@@ -1,5 +1,8 @@
 import { system } from '@minecraft/server';
-import { ActionFormData, ModalFormData, MessageFormData } from '@minecraft/server-ui';
+import { ModalFormData, MessageFormData } from '@minecraft/server-ui';
+import { NoticeboardForm } from './noticeboard_ui.js';
+
+const DEFAULT_SHOP_ICON = 'textures/ui/quest_shop';
 
 export class ShopUI {
     constructor(db, uiRouter) {
@@ -11,72 +14,101 @@ export class ShopUI {
         return Array.from(new Set(Array.from(this.db.shop.values()).map(item => item.category || 'General'))).sort();
     }
 
+    _resolveIcon(icon) {
+        return icon || DEFAULT_SHOP_ICON;
+    }
+
+    getPurchaseState(data, item) {
+        if (item.oneTime === true && data.purchasedShopItems.includes(item.id)) return 'owned';
+        const price = Number(item.price);
+        return Number.isFinite(price) && price > 0 && data.points >= price ? 'buy' : 'locked';
+    }
+
     openPlayerShop(player, category = null, fromNpc = false) {
         const data = this.db.getPlayer(player.id);
-        const categories = this.getCategories();
-        if (!category && categories.length > 1) {
-            const form = new ActionFormData().title('§6§lQUEST SHOP');
-            form.body(`§7Choose a shop category.\n\n§dWallet: §f${data.points} points`);
-            categories.forEach(name => {
-                const count = Array.from(this.db.shop.values()).filter(item => (item.category || 'General') === name).length;
-                form.button(`§f§l${name}\n§7${count} items`, 'textures/ui/quest_folder');
-            });
-            form.button('§8Back', 'textures/ui/quest_back');
-            form.show(player).then(result => {
-                if (result.canceled) return;
-                system.run(() => {
-                    if (result.selection === categories.length) this.router.openPlayerLog(player);
-                    else this.openPlayerShop(player, categories[result.selection], fromNpc);
-                });
-            });
-            return;
+        const allItems = Array.from(this.db.shop.values())
+            .sort((a, b) => Number(a.order || 0) - Number(b.order || 0) || a.name.localeCompare(b.name));
+        const items = category ? allItems.filter(item => (item.category || 'General') === category) : allItems;
+        const hasCategories = allItems.length > 0;
+
+        const form = new NoticeboardForm(this.router, 'shop')
+            .title('§e§lSHOP MENU')
+            .pill('All', !category)
+            .badge(`${data.points.toLocaleString()} Coins`, 'textures/ui/quest_coin');
+        if (hasCategories) form.pill('Categories', Boolean(category));
+        if (category) form.body(`§f§l${category}`);
+
+        items.forEach(item => {
+            const sub = item.description || (item.category || 'General');
+            form.shopCard(
+                `§f§l${item.name}\n§7${sub}\n§e${item.price} Coins${item.oneTime === true ? '  §7•  One-time purchase' : ''}`,
+                this._resolveIcon(item.icon),
+                this.getPurchaseState(data, item)
+            );
+        });
+
+        if (!items.length) {
+            form.body(category ? '§fNo shop items in this category.' : '§fNo shop items configured yet.');
         }
 
-        const selected = category || categories[0] || 'General';
-        const items = Array.from(this.db.shop.values())
-            .filter(item => (item.category || 'General') === selected)
-            .sort((a, b) => Number(a.order || 0) - Number(b.order || 0) || a.name.localeCompare(b.name));
-        const form = new ActionFormData().title(`§6§l${selected}`);
-        form.body(`§dWallet: §f${data.points} points\n§7Select an item to review and purchase.`);
-        items.forEach(item => {
-            const affordable = data.points >= item.price;
-            form.button(`${affordable ? '§f' : '§8'}${item.name}\n${affordable ? '§a' : '§c'}${item.price} points`, item.icon || 'textures/items/gold_ingot');
-        });
-        form.button(categories.length > 1 ? '§8Back to Categories' : '§8Back', 'textures/ui/quest_back');
         form.show(player).then(result => {
             if (result.canceled) return;
             system.run(() => {
-                if (result.selection === items.length) {
-                    if (categories.length > 1) this.openPlayerShop(player, null, fromNpc);
-                    else this.router.openPlayerLog(player);
-                    return;
+                if (result.selection === 0) this.openPlayerShop(player, null, fromNpc);
+                else if (hasCategories && result.selection === 1) this.pickCategory(player, category, fromNpc);
+                else {
+                    const item = items[result.selection - (hasCategories ? 2 : 1)];
+                    if (item) this.confirmPurchase(player, item, category, fromNpc);
                 }
-                this.confirmPurchase(player, items[result.selection], selected, fromNpc);
             });
         });
     }
 
+    pickCategory(player, currentCategory, fromNpc) {
+        const categories = this.getCategories();
+        if (!categories.length) {
+            this.openPlayerShop(player, null, fromNpc);
+            return;
+        }
+        new ModalFormData().title('Shop Categories')
+            .dropdown('Category', categories, { defaultValueIndex: Math.max(0, categories.indexOf(currentCategory)) })
+            .submitButton('Show Items')
+            .show(player).then(result => system.run(() => {
+                const category = result.canceled ? currentCategory : categories[result.formValues[0]];
+                this.openPlayerShop(player, category, fromNpc);
+            }));
+    }
+
     confirmPurchase(player, item, category, fromNpc) {
         const data = this.db.getPlayer(player.id);
-        if (data.points < item.price) {
-            player.sendMessage(`§c[Quest Shop] You need ${item.price} points, but have ${data.points}.`);
+        const state = this.getPurchaseState(data, item);
+        if (state !== 'buy') {
+            const message = state === 'owned' ? 'You already own this item.' : `Price: ${item.price} Coins. Balance: ${data.points} Coins.`;
+            player.sendMessage(`§e[Quest Shop] ${message}`);
             this.openPlayerShop(player, category, fromNpc);
             return;
         }
         new MessageFormData()
             .title(`Buy ${item.name}?`)
-            .body(`Price: ${item.price} points\nBalance after purchase: ${data.points - item.price}\n\n${item.description || ''}`)
-            .button1('Buy')
+            .body(`Price: ${item.price} Coins\nBalance after purchase: ${data.points - item.price} Coins\n\n${item.description || ''}`)
+            .button1('Buy Now')
             .button2('Cancel')
             .show(player).then(result => {
                 system.run(() => {
-                    if (result.selection === 0) {
-                        data.points -= item.price;
+                    if (!result.canceled && result.selection === 0) {
+                        const latest = this.db.getPlayer(player.id);
+                        if (this.db.shop.get(item.id) !== item || this.getPurchaseState(latest, item) !== 'buy') {
+                            player.sendMessage('§e[Quest Shop] This purchase is no longer available.');
+                            this.openPlayerShop(player, category, fromNpc);
+                            return;
+                        }
+                        latest.points -= item.price;
+                        if (!latest.purchasedShopItems.includes(item.id)) latest.purchasedShopItems.push(item.id);
                         this.db.savePlayer(player.id);
                         const commands = item.commands || (item.command ? [item.command] : []);
                         commands.forEach(command => { try { player.runCommand(command); } catch (e) { } });
-                        player.runCommand('playsound random.levelup @s ~~~ 0.8 1.2');
-                        player.sendMessage(`§a[Quest Shop] Purchased §f${item.name} §7for ${item.price} points.`);
+                        if (latest.settings?.soundEffects !== false) player.runCommand('playsound random.levelup @s ~~~ 0.8 1.2');
+                        player.sendMessage(`§a[Quest Shop] Purchased §f${item.name} §7for ${item.price} Coins.`);
                     }
                     this.openPlayerShop(player, category, fromNpc);
                 });
@@ -84,12 +116,14 @@ export class ShopUI {
     }
 
     openAdminShop(player) {
-        const items = Array.from(this.db.shop.values()).sort((a, b) => (a.category || 'General').localeCompare(b.category || 'General') || Number(a.order || 0) - Number(b.order || 0));
-        const form = new ActionFormData().title('§6§lSHOP MANAGER');
-        form.body(`§7${items.length} configured shop items across ${this.getCategories().length} categories.`);
-        form.button('§aAdd Shop Item', 'textures/items/gold_ingot');
-        items.forEach(item => form.button(`§f${item.name}\n§7${item.category || 'General'} • ${item.price} pts`, item.icon || 'textures/items/gold_ingot'));
-        form.button('§8Back', 'textures/ui/quest_back');
+        const items = Array.from(this.db.shop.values())
+            .sort((a, b) => (a.category || 'General').localeCompare(b.category || 'General') || Number(a.order || 0) - Number(b.order || 0));
+        const form = new NoticeboardForm(this.router, 'admin')
+            .title('§5§lSHOP MANAGER')
+            .body(`§7${items.length} configured shop items across ${this.getCategories().length} categories.`);
+        form.ctaButton('Add Shop Item\n§fCreate a new reward listing', DEFAULT_SHOP_ICON);
+        items.forEach(item => form.button(`§f§l${item.name}\n§7${item.category || 'General'} • §e${item.price} Coins`, this._resolveIcon(item.icon)));
+        form.button('§7Back', 'textures/ui/quest_back');
         form.show(player).then(result => {
             if (result.canceled) return;
             system.run(() => {
@@ -105,14 +139,15 @@ export class ShopUI {
         new ModalFormData().title(editItem ? 'Edit Shop Item' : 'Add Shop Item')
             .textField('Item name', 'Example: Diamond Kit', { defaultValue: editItem?.name || '' })
             .textField('Description', 'Shown before purchase', { defaultValue: editItem?.description || '' })
-            .textField('Category / shop menu', 'General', { defaultValue: editItem?.category || 'General' })
-            .textField('Price (numeric)', '100', { defaultValue: String(editItem?.price ?? 50) })
+            .textField('Category / shop tab', 'Tools', { defaultValue: editItem?.category || 'General' })
+            .textField('Price in Coins (numeric)', '100', { defaultValue: String(editItem?.price ?? 50) })
             .textField('Commands separated by semicolons', 'give @s diamond 1', { defaultValue: commands.join(';') })
-            .textField('Icon texture path', 'textures/items/gold_ingot', { defaultValue: editItem?.icon || 'textures/items/gold_ingot' })
+            .textField('Icon texture path', DEFAULT_SHOP_ICON, { defaultValue: this._resolveIcon(editItem?.icon) })
             .textField('Sort order (numeric)', '0', { defaultValue: String(editItem?.order ?? 0) })
+            .toggle('Limit to one purchase per player', { defaultValue: editItem?.oneTime === true })
             .show(player).then(result => {
                 if (result.canceled) return;
-                const [name, description, category, priceRaw, commandRaw, icon, orderRaw] = result.formValues;
+                const [name, description, category, priceRaw, commandRaw, icon, orderRaw, oneTime] = result.formValues;
                 if (!String(name || '').trim()) {
                     player.sendMessage('§c[Quest Shop] Item name cannot be empty.');
                     return;
@@ -127,8 +162,9 @@ export class ShopUI {
                     price: Math.max(1, Math.floor(Number(priceRaw) || 1)),
                     command: parsedCommands[0] || '',
                     commands: parsedCommands,
-                    icon: String(icon || 'textures/items/gold_ingot'),
-                    order: Number(orderRaw) || 0
+                    icon: String(icon || DEFAULT_SHOP_ICON),
+                    order: Number(orderRaw) || 0,
+                    oneTime
                 });
                 this.db.saveShop();
                 player.sendMessage(`§a[Quest Shop] ${editItem ? 'Updated' : 'Added'} §f${name}`);
@@ -139,7 +175,7 @@ export class ShopUI {
     uiEditShopItem(player, item) {
         new MessageFormData()
             .title(item.name)
-            .body(`Category: ${item.category || 'General'}\nPrice: ${item.price}\nCommands: ${item.commands?.length || 0}\nOrder: ${item.order || 0}`)
+            .body(`Category: ${item.category || 'General'}\nPrice: ${item.price} Coins\nCommands: ${item.commands?.length || 0}\nOrder: ${item.order || 0}`)
             .button1('Edit')
             .button2('Delete')
             .show(player).then(result => {

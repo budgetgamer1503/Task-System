@@ -1,7 +1,7 @@
-import { world, system, Player } from '@minecraft/server';
+import { world, system, Player, GameMode, EquipmentSlot, ItemStack } from '@minecraft/server';
 import { CONFIG, TYPES } from './config.js';
 import { dist, getProgressBar, formatTime, getTodayKey, isConsecutiveDay } from './utils.js';
-import { getObjectives, prerequisitesMet, objectiveTitle } from './objective_utils.js';
+import { getObjectives, getObjectiveWaypoint, getWaypointDirection, prerequisitesMet, objectiveTitle } from './objective_utils.js';
 
 export class QuestManager {
     constructor(db, achievementMgr, chainMgr, partyMgr, bountyMgr) {
@@ -80,19 +80,16 @@ export class QuestManager {
             const data = this.db.getPlayer(player.id);
             data.stats.itemsUsed++;
             this.db.markDirty(player.id);
+            this.achievements.checkForStat(player, 'itemsUsed');
         });
 
         world.afterEvents.playerSpawn.subscribe(ev => {
             if (!ev.initialSpawn) return;
             const player = ev.player;
-            if (!player.hasTag('received_quest_book_v3')) {
-                player.runCommand(`give @s ${CONFIG.ITEM_ID}`);
-                player.addTag('received_quest_book_v3');
-                player.sendMessage(`§a[Quest System] §7You received your Quest Book! §dv${CONFIG.VERSION}`);
-                player.sendMessage('§7Open it for chapters, co-op quests, bounties, achievements and the shop.');
-            }
             this.db.getPlayer(player.id);
             system.runTimeout(() => {
+                if (!player.isValid) return;
+                this.restoreQuestBook(player);
                 this.deliverPendingRewards(player);
                 this.syncSharedCompletions(player);
                 this.achievements.checkAll(player);
@@ -111,6 +108,31 @@ export class QuestManager {
         system.runInterval(() => {
             world.getAllPlayers().forEach(player => this.checkWorldObjectives(player));
         }, CONFIG.LOCATION_CHECK_INTERVAL);
+    }
+
+    restoreQuestBook(player) {
+        const inventory = player.getComponent('minecraft:inventory')?.container;
+        if (!inventory) return;
+        const offhand = player.getComponent('minecraft:equippable')?.getEquipment(EquipmentSlot.Offhand);
+        if (offhand?.typeId === CONFIG.ITEM_ID) return;
+        for (let slot = 0; slot < inventory.size; slot++) {
+            if (inventory.getItem(slot)?.typeId === CONFIG.ITEM_ID) return;
+        }
+        if (inventory.emptySlotsCount === 0) {
+            player.sendMessage('§7[Quest System] Make room in your inventory and rejoin to receive your Quest Book.');
+            return;
+        }
+        try {
+            const book = new ItemStack(CONFIG.ITEM_ID);
+            if (inventory.getItem(player.selectedSlotIndex)) {
+                if (inventory.addItem(book)) return;
+            } else {
+                inventory.setItem(player.selectedSlotIndex, book);
+            }
+            player.sendMessage('§a[Quest System] Your Quest Book is ready.');
+        } catch (error) {
+            console.warn('[Quest System] Could not restore the Quest Book:', error);
+        }
     }
 
     startInventoryPolling() {
@@ -169,6 +191,7 @@ export class QuestManager {
 
     isEligible(player, task) {
         if (!task?.active) return false;
+        if (this.db.serverProgress.worldRules?.creativeQuests === false && player.getGameMode() === GameMode.Creative) return false;
         const data = this.db.getPlayer(player.id);
         if (!prerequisitesMet(data, task)) return false;
         if (task.manualStart && !data.activeQuests.includes(task.id)) return false;
@@ -223,9 +246,16 @@ export class QuestManager {
         store.data.objectiveProgress[task.id] = values;
         if (!store.data.progress) store.data.progress = {};
         store.data.progress[task.id] = values.length === 1 ? values[0] : values.reduce((sum, current) => sum + current, 0);
+        const playerData = this.db.getPlayer(player.id);
+        if (!playerData.tracked && playerData.settings?.autoTrack !== false && values.some(v => v > 0)) {
+            playerData.tracked = task.id;
+            this.db.markDirty(player.id);
+        }
         this.saveStore(player, store);
         if (values.every((current, index) => current >= objectives[index].req)) this.completeTask(player, task, store);
-        else if (!absolute && Math.random() > 0.75) player.runCommand('playsound random.orb @s ~~~ 0.45 1.5');
+        else if (!absolute && playerData.settings?.soundEffects !== false && Math.random() > 0.75) {
+            player.runCommand('playsound random.orb @s ~~~ 0.45 1.5');
+        }
     }
 
     progressObjective(player, taskId, objectiveIndex, amount) {
@@ -251,6 +281,7 @@ export class QuestManager {
             const data = this.db.getPlayer(player.id);
             data.stats.distanceTravelled += travelled;
             this.db.markDirty(player.id);
+            this.achievements.checkForStat(player, 'distanceTravelled');
         }
 
         this.db.tasks.forEach(task => {
@@ -271,10 +302,11 @@ export class QuestManager {
                     } else if (objective.type === TYPES.LEVEL) {
                         this.setObjectiveAbsolute(player, task, index, player.level);
                     } else if (objective.type === TYPES.VISIT) {
-                        if (dist(player.location, objective.target) <= objective.radius) this.setObjectiveAbsolute(player, task, index, 1);
+                        const point = getObjectiveWaypoint(objective);
+                        if (point && dist(player.location, point) <= objective.radius) this.setObjectiveAbsolute(player, task, index, 1);
                     } else if (objective.type === TYPES.WALK) {
                         const values = this.getObjectiveValues(player, task);
-                        const checkpoint = objective.target?.[Math.floor(values[index] || 0)];
+                        const checkpoint = getObjectiveWaypoint(objective, values[index]);
                         if (checkpoint && dist(player.location, checkpoint) <= objective.radius) this.progressObjective(player, task.id, index, 1);
                     } else if (objective.type === TYPES.DISTANCE && travelled > 0) {
                         this.progressObjective(player, task.id, index, travelled);
@@ -349,7 +381,10 @@ export class QuestManager {
 
         data.points += points;
         data.stats.pointsEarned += points;
-        if (data.tracked === task.id) data.tracked = null;
+        if (data.tracked === task.id) {
+            data.tracked = null;
+            delete data.waypoint;
+        }
 
         if (task.repeatable) {
             const cooldownSec = Math.max(0, Number(task.cooldownSec ?? CONFIG.DEFAULT_COOLDOWN));
@@ -378,13 +413,13 @@ export class QuestManager {
         }
         this.db.savePlayer(playerId);
 
-        player.runCommand('playsound random.levelup @s');
+        if (data.settings?.soundEffects !== false) player.runCommand('playsound random.levelup @s');
         player.runCommand('title @s actionbar §a§lQuest Completed!');
         player.sendMessage('\n§a=============================');
         player.sendMessage(`§e COMPLETED: §f${task.name}${task.repeatable ? ' §d[Repeatable]' : ''}`);
         player.sendMessage(`§7 ${task.desc}`);
         player.sendMessage(`§d Points Earned: §f+${points} §7(Total: ${data.points})`);
-        if (data.streak.currentStreak > 1) player.sendMessage(`§6 🔥 ${data.streak.currentStreak}-Day Streak!`);
+        if (data.streak.currentStreak > 1) player.sendMessage(`§6 ★ ${data.streak.currentStreak}-Day Streak!`);
         if (task.repeatable && Number(task.cooldownSec ?? 0) > 0) player.sendMessage(`§7 Repeatable in §f${formatTime(task.cooldownSec)}`);
 
         if (rewardCommands.length) {
@@ -442,10 +477,12 @@ export class QuestManager {
             world.getAllPlayers().forEach(player => {
                 const data = this.db.getPlayer(player.id);
                 this.checkCooldowns(data, player.id);
+                if (data.settings?.showHud === false) return;
                 if (!data.tracked) return;
                 const task = this.db.tasks.get(data.tracked);
-                if (!task || this.isCompleted(player, task.id)) {
+                if (!task?.active || this.isCompleted(player, task.id)) {
                     data.tracked = null;
+                    delete data.waypoint;
                     this.db.savePlayer(player.id);
                     return;
                 }
@@ -456,12 +493,22 @@ export class QuestManager {
                 }
                 const objectives = getObjectives(task);
                 const values = this.getObjectiveValues(player, task);
-                const index = objectives.findIndex((objective, i) => values[i] < objective.req);
-                const objective = objectives[Math.max(0, index)];
-                const current = values[Math.max(0, index)] || 0;
-                let text = `§6§lQUEST: §e${task.name}\n§f${objectiveTitle(objective, Math.max(0, index))} §7${getProgressBar(current, objective.req)} §f${Math.floor(current)}/${objective.req}`;
+                const pinnedIndex = data.waypoint?.taskId === task.id ? data.waypoint.objectiveIndex : -1;
+                const hasPinnedObjective = objectives[pinnedIndex] && values[pinnedIndex] < objectives[pinnedIndex].req;
+                const index = hasPinnedObjective ? pinnedIndex : Math.max(0, objectives.findIndex((objective, i) => values[i] < objective.req));
+                const objective = objectives[index];
+                const current = values[index] || 0;
+                let text = `§6§lQUEST: §e${task.name}\n§f${objectiveTitle(objective, index)} §7${getProgressBar(current, objective.req)} §f${Math.floor(current)}/${objective.req}`;
+                const point = getObjectiveWaypoint(objective, current);
+                if (point) {
+                    const location = player.location;
+                    const distance = dist(location, point);
+                    const direction = distance <= objective.radius ? 'Here' : getWaypointDirection(location, point);
+                    const distanceLabel = data.settings?.showWaypointDistance === false ? '' : ` · ${Math.round(distance)}m`;
+                    text += ` §b[${direction}${distanceLabel}]`;
+                }
                 if (objectives.length > 1) text += ` §8(${values.filter((value, i) => value >= objectives[i].req).length}/${objectives.length})`;
-                if (task.deadline) text += ` §c⏰${formatTime(Math.max(0, Math.ceil((task.deadline - Date.now()) / 1000)))}`;
+                if (task.deadline) text += ` §c[${formatTime(Math.max(0, Math.ceil((task.deadline - Date.now()) / 1000)))}]`;
                 player.onScreenDisplay.setActionBar(text);
             });
         }, CONFIG.HUD_INTERVAL);

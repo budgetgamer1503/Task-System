@@ -1,51 +1,87 @@
 import { world, system } from '@minecraft/server';
-import { ActionFormData, ModalFormData, MessageFormData } from '@minecraft/server-ui';
+import { ModalFormData, MessageFormData } from '@minecraft/server-ui';
+import { NoticeboardForm, isPlayerAdmin } from './noticeboard_ui.js';
+import { ACHIEVEMENT_STATS } from '../achievement_manager.js';
 import { CONFIG, TYPES } from '../config.js';
 import { formatTime } from '../utils.js';
 import { parseObjectives, getObjectives, getPrerequisites, questFolder, taskOrder, folderOrder } from '../objective_utils.js';
 
 export class AdminUI {
-    constructor(db, chainMgr, npcMgr, backupMgr, uiRouter) {
+    constructor(db, chainMgr, npcMgr, backupMgr, achievementMgr, uiRouter) {
         this.db = db;
         this.chains = chainMgr;
         this.npcs = npcMgr;
         this.backups = backupMgr;
+        this.achievements = achievementMgr;
         this.router = uiRouter;
     }
 
     openMenu(player) {
-        new ActionFormData()
-            .title('§5§lQUEST SYSTEM ADMIN')
-            .body(`§7Task System v${CONFIG.VERSION}\n\n§f${this.db.tasks.size} quests • ${this.db.chains.size} chains • ${this.db.shop.size} shop items\n§7Create advanced quests, bind NPCs, and protect the database from this dashboard.`)
-            .button('§aCreate Quest\n§7Multi-objective advanced editor', 'textures/items/book_writable')
-            .button('§eManage Quests\n§7Edit, reorder or disable', 'textures/items/book_written')
-            .button('§6Quest Chains\n§7Story progression lines', 'textures/items/chain')
-            .button('§6Shop Manager\n§7Items and categorized menus', 'textures/items/gold_ingot')
-            .button('§bNPC Quest Givers\n§7Bind quests and shops to entities', 'textures/ui/quest_npc')
-            .button('§dDatabase Backups\n§7Create, restore or delete snapshots', 'textures/ui/quest_backup')
-            .button('§3Leaderboard', 'textures/ui/quest_type_approach')
-            .button('§5Admin Statistics', 'textures/items/clock_item')
-            .button('§cReset Player Data\n§7Choose an online player', 'textures/ui/quest_refresh')
-            .button('§eAdmin Guide', 'textures/items/book_normal')
-            .button('§fOpen Player Mode', 'textures/ui/quest_dashboard')
+        const rules = this.db.serverProgress.worldRules || { creativeQuests: true, allowDailyReset: true, enableLeaderboard: true };
+        new NoticeboardForm(this.router, 'admin')
+            .title('§5§lADMIN SETTINGS')
+            .body(
+                `§e! Server Admin Controls — Changes apply to all players\n\n` +
+                `§f${this.db.tasks.size} Quests  §7•  §f${this.db.chains.size} Chains  §7•  §f${this.db.shop.size} Shop Items  §7•  §f${this.backups.list().length} Backups\n` +
+                `§7Creative Quests: ${rules.creativeQuests !== false ? '§aON' : '§cOFF'}  §7|  Daily Reset: ${rules.allowDailyReset !== false ? '§aON' : '§cOFF'}  §7|  Leaderboard: ${rules.enableLeaderboard !== false ? '§aON' : '§cOFF'}`
+            )
+            .ctaButton('Create Quest\n§fAdd Daily, Story, or multi-objective quests', 'textures/ui/quest_type_craft')
+            .button('§f§lManage Quests\n§7Edit, reorder, prerequisites & toggle active', 'textures/ui/quest_folder')
+            .button('§f§lManage Shop Items\n§7Set coin prices, commands & categories', 'textures/ui/quest_shop')
+            .button('§f§lPlayer Progress & Rewards\n§7Grant coins or reset player data', 'textures/ui/quest_user')
+            .button('§f§lMode & World Rules\n§7Creative Quests, Daily Reset & Leaderboard', 'textures/ui/quest_settings')
+            .button('§f§lQuest Chains & NPC Givers\n§7Story arcs & NPC entity bindings', 'textures/ui/quest_npc')
+            .button('§f§lBackups & Season Data\n§7Snapshots, restore & reset season data', 'textures/ui/quest_backup')
+            .button('§f§lLeaderboard & Stats\n§7Standings, metrics & admin guide', 'textures/ui/quest_ranks')
+            .button('§f§lAdd Achievement\n§7Set a milestone and optional coin reward', 'textures/ui/quest_awards')
+            .button('§7Open Player Mode', 'textures/ui/quest_dashboard')
             .show(player).then(result => {
                 if (result.canceled) return;
                 system.run(() => {
                     switch (result.selection) {
                         case 0: this.uiCreateQuest(player); break;
                         case 1: this.uiManageQuests(player); break;
-                        case 2: this.uiManageChains(player); break;
-                        case 3: this.router.openShopAdmin(player); break;
-                        case 4: this.uiNpcBindings(player); break;
-                        case 5: this.uiBackups(player); break;
-                        case 6: this.router.openLeaderboard(player, 'admin'); break;
-                        case 7: this.uiAdminStats(player); break;
-                        case 8: this.uiResetPlayer(player); break;
-                        case 9: this.uiShowGuide(player); break;
-                        case 10: this.router.openPlayerLog(player); break;
+                        case 2: this.router.openShopAdmin(player); break;
+                        case 3: this.uiPlayerProgressAndRewards(player); break;
+                        case 4: this.uiWorldRules(player); break;
+                        case 5: this.uiChainsAndNpcHub(player); break;
+                        case 6: this.uiBackups(player); break;
+                        case 7: this.uiStatsAndLeaderboardHub(player); break;
+                        case 8: this.uiAddAchievement(player); break;
+                        case 9: this.router.openPlayerLog(player); break;
                     }
                 });
             });
+    }
+
+    uiAddAchievement(player, draft = {}) {
+        if (!isPlayerAdmin(player)) return;
+        new ModalFormData().title('Add Achievement')
+            .textField('Achievement name', 'Stone Mason', { defaultValue: draft.name || '' })
+            .textField('Description (optional)', 'Break 100 blocks', { defaultValue: draft.description || '' })
+            .dropdown('Progress counter', ACHIEVEMENT_STATS.map(([, label]) => label), { defaultValueIndex: draft.statIndex ?? 0 })
+            .textField('Required count', '100', { defaultValue: draft.thresholdText ?? '100' })
+            .textField('Coin reward', '0', { defaultValue: draft.pointsText ?? '0' })
+            .toggle('Hide until earned', { defaultValue: draft.hidden === true })
+            .submitButton('Create Achievement')
+            .show(player).then(result => system.run(() => {
+                if (!isPlayerAdmin(player)) return;
+                if (result.canceled) {
+                    this.openMenu(player);
+                    return;
+                }
+                const [name, description, statIndex, thresholdText, pointsText, hidden] = result.formValues;
+                const fields = { name, description, statIndex, thresholdText, pointsText, hidden };
+                const created = this.achievements.create({ ...fields, stat: ACHIEVEMENT_STATS[statIndex]?.[0] });
+                if (created.error) {
+                    player.sendMessage(`§c[Achievement] ${created.error}`);
+                    this.uiAddAchievement(player, fields);
+                    return;
+                }
+                player.sendMessage(`§a[Achievement] Created ${created.achievement.name}.`);
+                for (const online of world.getAllPlayers()) this.achievements.checkAll(online);
+                this.router.openAchievements(player);
+            }));
     }
 
     questTypeMeta(type) {
@@ -111,10 +147,6 @@ export class AdminUI {
     }
 
     uiCreateQuest(player) {
-        if (this.db.tasks.size >= CONFIG.MAX_TASKS) {
-            player.sendMessage(`§c[Quest System] Quest limit reached (${CONFIG.MAX_TASKS}).`);
-            return;
-        }
         this.uiSelectObjectiveType(
             player,
             '§a§lCREATE QUEST',
@@ -125,11 +157,11 @@ export class AdminUI {
 
     uiSelectObjectiveType(player, title, onSelect, onBack) {
         const types = Object.values(TYPES);
-        const form = new ActionFormData().title(title)
-            .body('§7Choose a quest type first. The next screen will only show fields that are relevant to that type.');
+        const form = new NoticeboardForm(this.router, 'admin').title(title)
+            .body('§8Choose a quest type first. The next screen will only show fields that are relevant to that type.');
         types.forEach(type => {
             const meta = this.questTypeMeta(type);
-            form.button(`§f${meta.label}\n§7${meta.description}`, meta.icon);
+            form.button(`§0§l${meta.label}\n§8${meta.description}`, meta.icon);
         });
         form.button('§8Back', 'textures/ui/quest_back');
         form.show(player).then(result => {
@@ -207,7 +239,7 @@ export class AdminUI {
         layout.forEach((field, index) => {
             const value = values[index];
             if (field === 'target') targetRaw = String(value || '').trim();
-            else if (field === 'quantity') req = Math.max(1, Math.min(1000000000, Math.floor(Number(value) || 1)));
+            else if (field === 'quantity') req = Math.max(1, Math.min(Number.MAX_SAFE_INTEGER, Math.floor(Number(value) || 1)));
             else if (field === 'radius') radius = Math.max(1, Math.min(128, Math.floor(Number(value) || CONFIG.PROXIMITY)));
             else if (field === 'label') label = String(value || '').trim();
         });
@@ -236,7 +268,7 @@ export class AdminUI {
         const visibilityValues = ['chapter', 'chain', 'npc', 'everywhere'];
         const scopeValues = ['player', 'party', 'server'];
         new ModalFormData().title('Quest Rules')
-            .toggle(`Player must activate quest (${CONFIG.MAX_ACTIVE_QUESTS} active maximum)`, { defaultValue: true })
+            .toggle('Player must activate quest (unlimited active quests)', { defaultValue: true })
             .toggle('Hidden until all prerequisites are completed', { defaultValue: false })
             .dropdown('Where this quest appears', ['Chapter / folder', 'Quest chain only', 'NPC only', 'Everywhere'], { defaultValueIndex: 0 })
             .dropdown('Who shares progress', ['Individual player', 'Party / co-op', 'Entire server'], { defaultValueIndex: 0 })
@@ -323,13 +355,13 @@ export class AdminUI {
     }
 
     uiAfterQuestCreated(player, task) {
-        new ActionFormData().title('§a§lQUEST CREATED')
-            .body(`§f${task.name}\n§7ID: ${task.id}\n\n§7You no longer need to type IDs. Use the buttons below to select prerequisite quests, add more objectives, or bind the quest to the nearest NPC.`)
-            .button('§eSelect Prerequisite Quests', 'textures/items/chain')
+        new NoticeboardForm(this.router, 'admin').title('§a§lQUEST CREATED')
+            .body(`§0${task.name}\n§8ID: ${task.id}\n\n§8You no longer need to type IDs. Use the buttons below to select prerequisite quests, add more objectives, or bind the quest to the nearest NPC.`)
+            .button('§6Select Prerequisite Quests', 'textures/ui/quest_type_craft')
             .button('§6Add Another Objective', 'textures/ui/quest_multi')
-            .button('§bBind This Quest to Nearest NPC', 'textures/ui/quest_npc')
-            .button('§fReview / Edit Quest', 'textures/items/book_written')
-            .button('§aDone', 'textures/ui/quest_dashboard')
+            .button('§3Bind This Quest to Nearest NPC', 'textures/ui/quest_npc')
+            .button('§0Review / Edit Quest', 'textures/ui/quest_folder')
+            .button('§2Done', 'textures/ui/quest_dashboard')
             .show(player).then(result => {
                 if (result.canceled) return;
                 system.run(() => {
@@ -347,11 +379,11 @@ export class AdminUI {
 
     uiManageQuests(player) {
         const tasks = Array.from(this.db.tasks.values()).sort((a, b) => folderOrder(a) - folderOrder(b) || questFolder(a).localeCompare(questFolder(b)) || taskOrder(a) - taskOrder(b) || a.name.localeCompare(b.name));
-        const form = new ActionFormData().title('§e§lMANAGE QUESTS');
-        form.body(`§7${tasks.length}/${CONFIG.MAX_TASKS} quests. Select a quest to edit its basic information, objectives, prerequisites, visibility, and rewards separately.`);
+        const form = new NoticeboardForm(this.router, 'admin').title('§e§lMANAGE QUESTS');
+        form.body(`§8${tasks.length} quests (unlimited). Select a quest to edit its basic information, objectives, prerequisites, visibility, and rewards separately.`);
         tasks.forEach(task => {
-            const tags = [task.active ? '§aON' : '§cOFF', task.scope === 'party' ? '§bCO-OP' : task.scope === 'server' ? '§dSERVER' : '', task.hidden ? '§8HIDDEN' : '', getObjectives(task).length > 1 ? `§6${getObjectives(task).length} OBJ` : ''].filter(Boolean).join(' ');
-            form.button(`§f${task.name}\n${tags} §7• ${questFolder(task)} • ${task.id}`, getObjectives(task).length > 1 ? 'textures/ui/quest_multi' : 'textures/items/book_written');
+            const tags = [task.active ? '§2ON' : '§4OFF', task.scope === 'party' ? '§3CO-OP' : task.scope === 'server' ? '§5SERVER' : '', task.hidden ? '§8HIDDEN' : '', getObjectives(task).length > 1 ? `§6${getObjectives(task).length} OBJ` : ''].filter(Boolean).join(' ');
+            form.button(`§0§l${task.name}\n${tags} §8• ${questFolder(task)} • ${task.id}`, getObjectives(task).length > 1 ? 'textures/ui/quest_multi' : this.questTypeMeta(getObjectives(task)[0]?.type).icon);
         });
         form.button('§8Back', 'textures/ui/quest_back');
         form.show(player).then(result => {
@@ -368,15 +400,15 @@ export class AdminUI {
         const prerequisiteNames = getPrerequisites(task).map(id => this.db.tasks.get(id)?.name || id);
         let body = `ID: ${task.id}\nChapter: ${questFolder(task)} (order ${folderOrder(task)})\nVisibility: ${task.visibility}\nScope: ${task.scope}\nOrder: ${task.order || 0}\nActive: ${task.active ? 'Yes' : 'No'}\nManual start: ${task.manualStart ? 'Yes' : 'No'}\nHidden: ${task.hidden ? 'Yes' : 'No'}\nRepeatable: ${task.repeatable ? `Yes (${formatTime(task.cooldownSec ?? 0)})` : 'No'}\nPrerequisites: ${prerequisiteNames.join(', ') || 'None'}\n\nObjectives:\n`;
         objectives.forEach((objective, index) => body += `${index + 1}. ${this.questTypeMeta(objective.type).label}: ${objective.targetRaw || '-'} (${objective.req})${objective.label ? ` - ${objective.label}` : ''}\n`);
-        new ActionFormData().title(`§e§l${task.name}`).body(body)
-            .button('§fEdit Basic Information', 'textures/items/book_writable')
-            .button(`§6Manage Objectives\n§7${objectives.length}/${CONFIG.MAX_OBJECTIVES}`, 'textures/ui/quest_multi')
-            .button(`§eManage Prerequisites\n§7${prerequisiteNames.length} selected`, 'textures/items/chain')
-            .button('§dRules, Visibility & Repeat', 'textures/ui/quest_toggle_on')
-            .button('§aRewards', 'textures/items/emerald')
-            .button('§bBind to Nearest NPC', 'textures/ui/quest_npc')
-            .button(task.active ? '§cDisable Quest' : '§aEnable Quest', 'textures/ui/quest_refresh')
-            .button('§cDelete Quest', 'textures/ui/quest_close')
+        new NoticeboardForm(this.router, 'admin').title(`§e§l${task.name}`).body(body)
+            .button('§0Edit Basic Information', 'textures/ui/quest_folder')
+            .button(`§6Manage Objectives\n§8${objectives.length} objective(s)`, 'textures/ui/quest_multi')
+            .button(`§6Manage Prerequisites\n§8${prerequisiteNames.length} selected`, 'textures/ui/quest_type_craft')
+            .button('§5Rules, Visibility & Repeat', 'textures/ui/quest_toggle_on')
+            .button('§2Rewards', 'textures/ui/quest_shop')
+            .button('§3Bind to Nearest NPC', 'textures/ui/quest_npc')
+            .button(task.active ? '§4Disable Quest' : '§2Enable Quest', 'textures/ui/quest_refresh')
+            .button('§4Delete Quest', 'textures/ui/quest_close')
             .button('§8Back', 'textures/ui/quest_back')
             .show(player).then(result => {
                 if (result.canceled) return;
@@ -436,7 +468,7 @@ export class AdminUI {
         const scopeValues = ['player', 'party', 'server'];
         const deadlineMin = task.deadline ? Math.max(0, Math.round((task.deadline - Date.now()) / 60000)) : 0;
         new ModalFormData().title(`Rules: ${task.name}`)
-            .toggle(`Player must activate quest (${CONFIG.MAX_ACTIVE_QUESTS} active maximum)`, { defaultValue: task.manualStart ?? true })
+            .toggle('Player must activate quest (unlimited active quests)', { defaultValue: task.manualStart ?? true })
             .toggle('Hidden until all prerequisites are completed', { defaultValue: task.hidden || false })
             .dropdown('Where this quest appears', ['Chapter / folder', 'Quest chain only', 'NPC only', 'Everywhere'], { defaultValueIndex: Math.max(0, visibilityValues.indexOf(task.visibility || 'chapter')) })
             .dropdown('Who shares progress', ['Individual player', 'Party / co-op', 'Entire server'], { defaultValueIndex: Math.max(0, scopeValues.indexOf(task.scope || 'player')) })
@@ -491,24 +523,19 @@ export class AdminUI {
 
     uiManageObjectives(player, task) {
         const objectives = getObjectives(task);
-        const form = new ActionFormData().title(`§6§lOBJECTIVES: ${task.name}`)
-            .body(`§7Each objective has its own type-specific editor. A quest completes only after all ${objectives.length} objective(s) are complete.`)
-            .button(`§aAdd Objective\n§7${objectives.length}/${CONFIG.MAX_OBJECTIVES}`, 'textures/ui/quest_multi');
+        const form = new NoticeboardForm(this.router, 'admin').title(`§6§lOBJECTIVES: ${task.name}`)
+            .body(`§8Each objective has its own type-specific editor. A quest completes only after all ${objectives.length} objective(s) are complete.`)
+            .button(`§2§lAdd Objective\n§8${objectives.length} total (unlimited)`, 'textures/ui/quest_multi');
         objectives.forEach((objective, index) => {
             const meta = this.questTypeMeta(objective.type);
-            form.button(`§f${index + 1}. ${meta.label}\n§7${objective.label || objective.targetRaw || `${objective.req} required`}`, meta.icon);
+            form.button(`§0${index + 1}. ${meta.label}\n§8${objective.label || objective.targetRaw || `${objective.req} required`}`, meta.icon);
         });
         form.button('§8Back', 'textures/ui/quest_back');
         form.show(player).then(result => {
             if (result.canceled) return;
             system.run(() => {
                 if (result.selection === 0) {
-                    if (objectives.length >= CONFIG.MAX_OBJECTIVES) {
-                        player.sendMessage(`§c[Quest System] Maximum ${CONFIG.MAX_OBJECTIVES} objectives reached.`);
-                        this.uiManageObjectives(player, task);
-                    } else {
-                        this.uiSelectObjectiveType(player, '§6§lADD OBJECTIVE', type => this.uiObjectiveForm(player, task, -1, type, 'objectives'), () => this.uiManageObjectives(player, task));
-                    }
+                    this.uiSelectObjectiveType(player, '§6§lADD OBJECTIVE', type => this.uiObjectiveForm(player, task, -1, type, 'objectives'), () => this.uiManageObjectives(player, task));
                 } else if (result.selection === objectives.length + 1) this.uiQuestAdminDetails(player, task);
                 else this.uiObjectiveDetails(player, task, result.selection - 1);
             });
@@ -522,9 +549,9 @@ export class AdminUI {
             return;
         }
         const meta = this.questTypeMeta(objective.type);
-        new ActionFormData().title(`§6§l${meta.label}`)
+        new NoticeboardForm(this.router, 'admin').title(`§6§l${meta.label}`)
             .body(`Type: ${objective.type}\nTarget: ${objective.targetRaw || '-'}\nRequired: ${objective.req}\nRadius: ${objective.radius || CONFIG.PROXIMITY}\nLabel: ${objective.label || 'Automatic'}`)
-            .button('§aEdit / Change Type', 'textures/items/book_writable')
+            .button('§aEdit / Change Type', 'textures/ui/quest_folder')
             .button('§cDelete Objective', 'textures/ui/quest_close')
             .button('§8Back', 'textures/ui/quest_back')
             .show(player).then(result => {
@@ -562,7 +589,7 @@ export class AdminUI {
             const objectives = getObjectives(task);
             if (index >= 0) objectives[index] = objective;
             else objectives.push(objective);
-            task.objectives = objectives.slice(0, CONFIG.MAX_OBJECTIVES);
+            task.objectives = objectives;
             this.syncPrimaryObjective(task);
             this.db.saveTasks();
             player.sendMessage(`§a[Quest System] ${index >= 0 ? 'Objective updated' : 'Objective added'}.`);
@@ -599,15 +626,15 @@ export class AdminUI {
         const candidates = Array.from(this.db.tasks.values())
             .filter(candidate => candidate.id !== task.id)
             .sort((a, b) => questFolder(a).localeCompare(questFolder(b)) || a.name.localeCompare(b.name));
-        const form = new ActionFormData().title(`§e§lPREREQUISITES: ${task.name}`)
-            .body('§7Click quests to select or remove them. Players must complete every selected quest before this quest unlocks. No Quest IDs need to be typed.');
+        const form = new NoticeboardForm(this.router, 'admin').title(`§e§lPREREQUISITES: ${task.name}`)
+            .body('§8Click quests to select or remove them. Players must complete every selected quest before this quest unlocks. No Quest IDs need to be typed.');
         candidates.forEach(candidate => {
             const checked = selected.has(candidate.id);
             const cycle = !checked && this.wouldCreatePrerequisiteCycle(task.id, candidate.id);
-            form.button(`${checked ? '§a[Selected]' : cycle ? '§8[Cycle blocked]' : '§7[Not selected]'} §f${candidate.name}\n§7${questFolder(candidate)} • ${candidate.id}`, 'textures/items/book_written');
+            form.button(`${checked ? '§2[Selected]' : cycle ? '§8[Cycle blocked]' : '§8[Not selected]'} §0${candidate.name}\n§8${questFolder(candidate)} • ${candidate.id}`, 'textures/ui/quest_folder');
         });
-        form.button('§cClear All', 'textures/ui/quest_close');
-        form.button('§aDone', 'textures/ui/quest_dashboard');
+        form.button('§4Clear All', 'textures/ui/quest_close');
+        form.button('§2Done', 'textures/ui/quest_dashboard');
         form.show(player).then(result => {
             if (result.canceled) return;
             system.run(() => {
@@ -659,10 +686,10 @@ export class AdminUI {
 
     uiManageChains(player) {
         const chains = Array.from(this.db.chains.values());
-        const form = new ActionFormData().title('§6§lQUEST CHAINS');
-        form.body(`§7${chains.length}/${CONFIG.MAX_CHAINS} progression chains.`);
-        form.button('§aCreate Chain', 'textures/items/chain');
-        chains.forEach(chain => form.button(`§f${chain.name}\n§7${chain.arc} • ${chain.quests.length} quests`, chain.icon || 'textures/items/chain'));
+        const form = new NoticeboardForm(this.router, 'admin').title('§6§lQUEST CHAINS');
+        form.body(`§8${chains.length} progression chains (unlimited).`);
+        form.button('§2§lCreate Chain', 'textures/ui/quest_type_craft');
+        chains.forEach(chain => form.button(`§0${chain.name}\n§8${chain.arc} • ${chain.quests.length} quests`, (chain.icon && chain.icon.startsWith('textures/ui/')) ? chain.icon : 'textures/ui/quest_type_craft'));
         form.button('§8Back', 'textures/ui/quest_back');
         form.show(player).then(result => {
             if (result.canceled) return;
@@ -709,8 +736,8 @@ export class AdminUI {
     uiEditChain(player, chain) {
         let body = `Arc: ${chain.arc}\nQuests: ${chain.quests.length}\nBonus: ${chain.completionRewards?.points || 0} points\n\nOrder:\n`;
         chain.quests.forEach((id, index) => body += `${index + 1}. ${this.db.tasks.get(id)?.name || id}\n`);
-        new ActionFormData().title(`§6§l${chain.name}`).body(body)
-            .button('§aEdit Chain', 'textures/items/book_writable')
+        new NoticeboardForm(this.router, 'admin').title(`§6§l${chain.name}`).body(body)
+            .button('§aEdit Chain', 'textures/ui/quest_type_craft')
             .button('§cDelete Chain', 'textures/ui/quest_close')
             .button('§8Back', 'textures/ui/quest_back')
             .show(player).then(result => {
@@ -730,11 +757,11 @@ export class AdminUI {
         const nearest = this.npcs.nearestEntity(player);
         const nearestLabel = nearest ? `${nearest.typeId}${nearest.nameTag ? ` (${nearest.nameTag})` : ''}` : 'No valid entity within 8 blocks';
         const bindingLabel = nearest ? this.npcs.describeBinding(nearest) : 'None';
-        new ActionFormData().title('§b§lNPC QUEST GIVERS')
-            .body(`§7Nearest target: §f${nearestLabel}\n§7Current binding: §f${bindingLabel}\n\n§7Stand close to an NPC or mob. You will select the quest, chapter, or shop from a list, so no IDs need to be typed.\n\n§8Vanilla NPC fallback command:\n§7/scriptevent tasksystem:open_npc`)
-            .button('§aBind Nearest Entity', 'textures/ui/quest_npc')
-            .button('§eTest Nearest Binding', 'textures/ui/quest_dashboard')
-            .button('§cRemove Nearest Binding', 'textures/ui/quest_close')
+        new NoticeboardForm(this.router, 'admin').title('§b§lNPC QUEST GIVERS')
+            .body(`§8Nearest target: §0${nearestLabel}\n§8Current binding: §0${bindingLabel}\n\n§8Stand close to an NPC or mob. You will select the quest, chapter, or shop from a list, so no IDs need to be typed.\n\n§8Vanilla NPC fallback command:\n§0/scriptevent tasksystem:open_npc`)
+            .button('§2Bind Nearest Entity', 'textures/ui/quest_npc')
+            .button('§6Test Nearest Binding', 'textures/ui/quest_dashboard')
+            .button('§4Remove Nearest Binding', 'textures/ui/quest_close')
             .button('§8Back', 'textures/ui/quest_back')
             .show(player).then(result => {
                 if (result.canceled) return;
@@ -759,11 +786,11 @@ export class AdminUI {
             this.uiNpcBindings(player);
             return;
         }
-        new ActionFormData().title('§b§lCHOOSE NPC MENU')
+        new NoticeboardForm(this.router, 'admin').title('§b§lCHOOSE NPC MENU')
             .body(`§7Binding target: §f${nearest.typeId}${nearest.nameTag ? ` (${nearest.nameTag})` : ''}\n\n§7Choose what should open when a player interacts with it.`)
-            .button('§eSpecific Quest', 'textures/items/book_written')
+            .button('§eSpecific Quest', 'textures/ui/quest_folder')
             .button('§6Quest Chapter / Folder', 'textures/ui/quest_folder')
-            .button('§aShop Category', 'textures/items/emerald')
+            .button('§aShop Category', 'textures/ui/quest_shop')
             .button('§bFull Quest Dashboard', 'textures/ui/quest_dashboard')
             .button('§8Back', 'textures/ui/quest_back')
             .show(player).then(result => {
@@ -783,9 +810,9 @@ export class AdminUI {
 
     uiBindNpcQuest(player) {
         const tasks = Array.from(this.db.tasks.values()).sort((a, b) => questFolder(a).localeCompare(questFolder(b)) || a.name.localeCompare(b.name));
-        const form = new ActionFormData().title('§e§lSELECT NPC QUEST')
+        const form = new NoticeboardForm(this.router, 'admin').title('§e§lSELECT NPC QUEST')
             .body('§7Select by quest name. The internal Quest ID will be handled automatically.');
-        tasks.forEach(task => form.button(`§f${task.name}\n§7${questFolder(task)} • ${task.id}`, getObjectives(task).length > 1 ? 'textures/ui/quest_multi' : 'textures/items/book_written'));
+        tasks.forEach(task => form.button(`§f${task.name}\n§7${questFolder(task)} • ${task.id}`, getObjectives(task).length > 1 ? 'textures/ui/quest_multi' : this.questTypeMeta(getObjectives(task)[0]?.type).icon));
         form.button('§8Back', 'textures/ui/quest_back');
         form.show(player).then(result => {
             if (result.canceled) return;
@@ -803,7 +830,7 @@ export class AdminUI {
 
     uiBindNpcFolder(player) {
         const folders = this.db.getFolders(true);
-        const form = new ActionFormData().title('§6§lSELECT NPC CHAPTER')
+        const form = new NoticeboardForm(this.router, 'admin').title('§6§lSELECT NPC CHAPTER')
             .body('§7Select the chapter that this NPC should open.');
         folders.forEach(folder => form.button(`§f${folder.name}\n§7${folder.count} quest(s)`, 'textures/ui/quest_folder'));
         form.button('§8Back', 'textures/ui/quest_back');
@@ -823,10 +850,10 @@ export class AdminUI {
 
     uiBindNpcShop(player) {
         const categories = Array.from(new Set(Array.from(this.db.shop.values()).map(item => item.category || 'General'))).sort();
-        const form = new ActionFormData().title('§a§lSELECT NPC SHOP')
+        const form = new NoticeboardForm(this.router, 'admin').title('§a§lSELECT NPC SHOP')
             .body('§7Select a shop category, or let the NPC open the complete shop.');
-        form.button('§fAll Shop Categories', 'textures/items/emerald');
-        categories.forEach(category => form.button(`§f${category}`, 'textures/items/emerald'));
+        form.button('§fAll Shop Categories', 'textures/ui/quest_shop');
+        categories.forEach(category => form.button(`§f${category}`, 'textures/ui/quest_shop'));
         form.button('§8Back', 'textures/ui/quest_back');
         form.show(player).then(result => {
             if (result.canceled) return;
@@ -845,17 +872,19 @@ export class AdminUI {
 
     uiBackups(player) {
         const backups = this.backups.list();
-        const form = new ActionFormData().title('§d§lDATABASE BACKUPS');
-        form.body(`§7Up to ${CONFIG.MAX_BACKUPS} compressed world snapshots are stored in dynamic-property chunks. Backups include quests, chains, shops, all stored player profiles, parties and bounties.`);
-        form.button('§aCreate Backup Now', 'textures/ui/quest_backup');
-        backups.forEach(entry => form.button(`§f${entry.label}\n§7${new Date(entry.createdAt).toISOString().replace('T', ' ').slice(0, 16)} • ${Math.ceil(entry.bytes / 1024)} KB`, 'textures/items/book_written'));
-        form.button('§8Back', 'textures/ui/quest_back');
+        const form = new NoticeboardForm(this.router, 'admin').title('§5§lBACKUPS & SEASON DATA');
+        form.body(`§7Up to ${CONFIG.MAX_BACKUPS} compressed snapshots stored in chunked properties. Export snapshots or reset all season progress.`);
+        form.button('§a§lCreate Backup Snapshot\n§7Save quests, shop, chains & players', 'textures/ui/quest_backup');
+        form.button('§c§lReset All Season Data\n§7Clear all player progress & server completions', 'textures/ui/quest_close');
+        backups.forEach(entry => form.button(`§f§l${entry.label}\n§7${new Date(entry.createdAt).toISOString().replace('T', ' ').slice(0, 16)} • ${Math.ceil(entry.bytes / 1024)} KB`, 'textures/ui/quest_backup'));
+        form.button('§7Back', 'textures/ui/quest_back');
         form.show(player).then(result => {
             if (result.canceled) return;
             system.run(() => {
                 if (result.selection === 0) this.uiCreateBackup(player);
-                else if (result.selection === backups.length + 1) this.openMenu(player);
-                else this.uiBackupDetails(player, backups[result.selection - 1]);
+                else if (result.selection === 1) this.uiConfirmSeasonReset(player);
+                else if (result.selection === backups.length + 2) this.openMenu(player);
+                else this.uiBackupDetails(player, backups[result.selection - 2]);
             });
         });
     }
@@ -876,7 +905,7 @@ export class AdminUI {
     }
 
     uiBackupDetails(player, entry) {
-        new ActionFormData().title(`§d§l${entry.label}`)
+        new NoticeboardForm(this.router, 'admin').title(`§d§l${entry.label}`)
             .body(`Created: ${new Date(entry.createdAt).toISOString()}\nSize: ${entry.bytes} bytes\nChunks: ${entry.chunks}\n\nRestoring replaces current quest-system data. Create a fresh backup first.`)
             .button('§eRestore Backup', 'textures/ui/quest_refresh')
             .button('§cDelete Backup', 'textures/ui/quest_close')
@@ -902,7 +931,7 @@ export class AdminUI {
 
     uiResetPlayer(player) {
         const players = world.getAllPlayers();
-        const form = new ActionFormData().title('§c§lRESET PLAYER DATA');
+        const form = new NoticeboardForm(this.router, 'admin').title('§c§lRESET PLAYER DATA');
         form.body('§7Choose an online player. This clears quest progress, points, achievements, active quests, party link and bounty progress.');
         players.forEach(target => form.button(`§f${target.name}${target.id === player.id ? ' §7(You)' : ''}`, 'textures/ui/quest_user'));
         form.button('§8Back', 'textures/ui/quest_back');
@@ -941,36 +970,190 @@ export class AdminUI {
         const npcOnly = tasks.filter(task => task.visibility === 'npc').length;
         const totalCompletions = players.reduce((sum, data) => sum + (data.stats?.tasksCompleted || 0), 0);
         const totalPoints = players.reduce((sum, data) => sum + (data.points || 0), 0);
-        const body = `§eQuest Content\n§f${tasks.filter(task => task.active).length}/${tasks.length} active quests\n§f${folders} chapters\n§f${multi} multi-objective quests\n§f${coOp} party quests\n§f${npcOnly} NPC-only quests\n§f${this.db.chains.size} chains\n§f${this.db.shop.size} shop items\n\n§bLive Systems\n§f${world.getAllPlayers().length} online players\n§f${players.length} loaded player profiles\n§f${totalCompletions} total completions\n§f${totalPoints} wallet points held\n§f${this.backups.list().length} backups`;
-        new ActionFormData().title('§5§lADMIN STATISTICS').body(body)
+        const body = `§6Quest Content\n§0${tasks.filter(task => task.active).length}/${tasks.length} active quests\n§0${folders} chapters\n§0${multi} multi-objective quests\n§0${coOp} party quests\n§0${npcOnly} NPC-only quests\n§0${this.db.chains.size} chains\n§0${this.db.shop.size} shop items\n\n§3Live Systems\n§0${world.getAllPlayers().length} online players\n§0${players.length} loaded player profiles\n§0${totalCompletions} total completions\n§0${totalPoints} wallet points held\n§0${this.backups.list().length} backups`;
+        new NoticeboardForm(this.router, 'admin').title('§5§lADMIN STATISTICS').body(body)
             .button('§8Back', 'textures/ui/quest_back')
-            .show(player).then(() => system.run(() => this.openMenu(player)));
+            .show(player).then(result => { if (!result.canceled) system.run(() => this.openMenu(player)); });
     }
 
     uiShowGuide(player) {
-        const body = `§eCreating a Quest
-§7Choose a quest type first. Each type opens a smaller form containing only the target, amount, radius, or other fields it needs.
+        const body = `§6Creating a Quest
+§8Choose a quest type first. Each type opens a smaller form containing only the target, amount, radius, or other fields it needs.
 
-§ePrerequisites
-§7Open Manage Quests, select a quest, then choose Manage Prerequisites. Click quest names to select multiple prerequisites. IDs are handled automatically.
+§6Prerequisites
+§8Open Manage Quests, select a quest, then choose Manage Prerequisites. Click quest names to select multiple prerequisites. IDs are handled automatically.
 
-§eMultiple Objectives
-§7Open Manage Objectives and add each objective separately. Every objective must be completed for the quest to finish.
+§6Multiple Objectives
+§8Open Manage Objectives and add each objective separately. Every objective must be completed for the quest to finish.
 
-§eVisibility
-§fchapter §7appears inside folders.
-§fchain §7appears only through its chain.
-§fnpc §7opens only from a bound entity.
-§feverywhere §7appears in normal chapter menus and may also be bound.
+§6Visibility
+§0chapter §8appears inside folders.
+§0chain §8appears only through its chain.
+§0npc §8opens only from a bound entity.
+§0everywhere §8appears in normal chapter menus and may also be bound.
 
-§eNPC Binding
-§7Stand within eight blocks of an NPC or mob, choose NPC Quest Givers, then select a quest, chapter, or shop by name. Bound interactions cancel the normal entity interaction before opening the quest UI. For a vanilla NPC button fallback, use:
-§f/scriptevent tasksystem:open_npc
+§6NPC Binding
+§8Stand within eight blocks of an NPC or mob, choose NPC Quest Givers, then select a quest, chapter, or shop by name. Bound interactions cancel the normal entity interaction before opening the quest UI. For a vanilla NPC button fallback, use:
+§0/scriptevent tasksystem:open_npc
 
-§eCo-Op
-§7Set progress scope to Party / co-op. Every party member contributes to the same objective progress.`;
-        new ActionFormData().title('§e§lADMIN GUIDE').body(body)
+§6Co-Op
+§8Set progress scope to Party / co-op. Every party member contributes to the same objective progress.`;
+        new NoticeboardForm(this.router, 'admin').title('§e§lADMIN GUIDE').body(body)
             .button('§8Back', 'textures/ui/quest_back')
-            .show(player).then(() => system.run(() => this.openMenu(player)));
+            .show(player).then(result => { if (!result.canceled) system.run(() => this.openMenu(player)); });
+    }
+
+    uiPlayerProgressAndRewards(player) {
+        const players = world.getAllPlayers();
+        const form = new NoticeboardForm(this.router, 'admin')
+            .title('§5§lPLAYER REWARDS & RESET')
+            .body('§7Select a player to grant quest coins or reset their progress.');
+        players.forEach(target => {
+            const pData = this.db.getPlayer(target.id);
+            form.button(
+                `§f§l${target.name}${target.id === player.id ? ' §7(You)' : ''}\n§e${pData.points} Coins  §7•  ${pData.completed.length} quests completed`,
+                'textures/ui/quest_user'
+            );
+        });
+        form.button('§7Back', 'textures/ui/quest_back');
+        form.show(player).then(result => {
+            if (result.canceled) return;
+            system.run(() => {
+                if (result.selection === players.length) this.openMenu(player);
+                else this.uiPlayerAdminActions(player, players[result.selection]);
+            });
+        });
+    }
+
+    uiPlayerAdminActions(admin, target) {
+        const pData = this.db.getPlayer(target.id);
+        new NoticeboardForm(this.router, 'admin')
+            .title('§5§lPLAYER ACTIONS')
+            .body(`§f${target.name}\n§eCoins: §f${pData.points}  §7|  §fCompleted: ${pData.completed.length}  §7|  §fActive: ${pData.activeQuests.length}`)
+            .button('§a§lGrant / Adjust Coins\n§7Add or subtract coins from player balance', 'textures/ui/quest_shop')
+            .button('§c§lReset Player Progress\n§7Clear quests, coins, achievements & stats', 'textures/ui/quest_refresh')
+            .button('§7Back', 'textures/ui/quest_back')
+            .show(admin).then(result => {
+                if (result.canceled) return;
+                system.run(() => {
+                    if (result.selection === 0) this.uiGrantCoins(admin, target);
+                    else if (result.selection === 1) this.uiConfirmResetPlayer(admin, target);
+                    else this.uiPlayerProgressAndRewards(admin);
+                });
+            });
+    }
+
+    uiGrantCoins(admin, target) {
+        new ModalFormData().title(`Grant Coins: ${target.name}`)
+            .textField('Coins to add (negative subtracts)', '250', { defaultValue: '250' })
+            .show(admin).then(result => {
+                if (result.canceled) return;
+                const amount = Math.floor(Number(result.formValues[0]) || 0);
+                if (!amount) {
+                    system.run(() => this.uiPlayerAdminActions(admin, target));
+                    return;
+                }
+                const pData = this.db.getPlayer(target.id);
+                pData.points = Math.max(0, (pData.points || 0) + amount);
+                if (amount > 0) pData.stats.pointsEarned = (pData.stats.pointsEarned || 0) + amount;
+                this.db.savePlayer(target.id);
+                admin.sendMessage(`§a[Admin] Updated §f${target.name} §7coin balance by §e${amount > 0 ? `+${amount}` : amount} §7(New: ${pData.points}).`);
+                if (target.id !== admin.id) target.sendMessage(`§e[Quest System] An admin adjusted your coin balance by §f${amount > 0 ? `+${amount}` : amount} Coins§e.`);
+                system.run(() => this.uiPlayerAdminActions(admin, target));
+            });
+    }
+
+    uiWorldRules(player) {
+        if (!this.db.serverProgress.worldRules) {
+            this.db.serverProgress.worldRules = { creativeQuests: true, allowDailyReset: true, enableLeaderboard: true };
+        }
+        const rules = this.db.serverProgress.worldRules;
+        const onOff = v => v !== false ? '§aON' : '§cOFF';
+        const tog = v => v !== false ? 'textures/ui/quest_toggle_on' : 'textures/ui/toggle_off';
+
+        new NoticeboardForm(this.router, 'admin')
+            .title('§5§lMODE & WORLD RULES')
+            .body(
+                `§7Server-wide rules apply immediately to all online players.\n\n` +
+                `§f● Enable Quests in Creative: ${onOff(rules.creativeQuests)}\n` +
+                `§f● Allow Daily Reset: ${onOff(rules.allowDailyReset)}\n` +
+                `§f● Enable Leaderboard: ${onOff(rules.enableLeaderboard)}`
+            )
+            .button(`§f§lEnable Quests in Creative\n§7Currently ${rules.creativeQuests !== false ? 'ON' : 'OFF'}`, tog(rules.creativeQuests))
+            .button(`§f§lAllow Daily Reset\n§7Currently ${rules.allowDailyReset !== false ? 'ON' : 'OFF'}`, tog(rules.allowDailyReset))
+            .button(`§f§lEnable Leaderboard\n§7Currently ${rules.enableLeaderboard !== false ? 'ON' : 'OFF'}`, tog(rules.enableLeaderboard))
+            .button('§7Back', 'textures/ui/quest_back')
+            .show(player).then(result => {
+                if (result.canceled) return;
+                system.run(() => {
+                    if (result.selection === 0) rules.creativeQuests = !(rules.creativeQuests !== false);
+                    else if (result.selection === 1) rules.allowDailyReset = !(rules.allowDailyReset !== false);
+                    else if (result.selection === 2) rules.enableLeaderboard = !(rules.enableLeaderboard !== false);
+                    else { this.openMenu(player); return; }
+                    this.db.saveServerProgress();
+                    this.uiWorldRules(player);
+                });
+            });
+    }
+
+    uiChainsAndNpcHub(player) {
+        new NoticeboardForm(this.router, 'admin')
+            .title('§5§lCHAINS & NPC GIVERS')
+            .body(`§7${this.db.chains.size} chains configured. Bind NPCs or mobs within 8 blocks.`)
+            .button('§f§lQuest Chains\n§7Manage multi-stage story progression', 'textures/ui/quest_type_craft')
+            .button('§f§lNPC Quest Givers\n§7Bind quests, chapters & shops to entities', 'textures/ui/quest_npc')
+            .button('§7Back', 'textures/ui/quest_back')
+            .show(player).then(result => {
+                if (result.canceled) return;
+                system.run(() => {
+                    if (result.selection === 0) this.uiManageChains(player);
+                    else if (result.selection === 1) this.uiNpcBindings(player);
+                    else this.openMenu(player);
+                });
+            });
+    }
+
+    uiStatsAndLeaderboardHub(player) {
+        new NoticeboardForm(this.router, 'admin')
+            .title('§5§lSTATS & GUIDE')
+            .body('§7Inspect server standings, quest totals, and admin documentation.')
+            .button('§f§lLeaderboard\n§7View player rankings & coins', 'textures/ui/quest_ranks')
+            .button('§f§lAdmin Statistics\n§7Loaded profiles, completions & backups', 'textures/ui/quest_awards')
+            .button('§f§lAdmin Guide\n§7Prerequisites, NPCs, objectives & co-op', 'textures/ui/quest_folder')
+            .button('§7Back', 'textures/ui/quest_back')
+            .show(player).then(result => {
+                if (result.canceled) return;
+                system.run(() => {
+                    if (result.selection === 0) this.router.openLeaderboard(player, 'admin');
+                    else if (result.selection === 1) this.uiAdminStats(player);
+                    else if (result.selection === 2) this.uiShowGuide(player);
+                    else this.openMenu(player);
+                });
+            });
+    }
+
+    uiConfirmSeasonReset(player) {
+        new MessageFormData()
+            .title('Reset All Season Data?')
+            .body('This resets every loaded player profile (progress, coins, achievements, streaks) and server progress, while keeping your configured Quests, Chains, and Shop items.\n\nCreate a backup first if unsure.')
+            .button1('Reset Season Data')
+            .button2('Cancel')
+            .show(player).then(result => {
+                system.run(() => {
+                    if (result.selection === 0) {
+                        for (const id of this.db.playerData.keys()) this.db.resetPlayer(id);
+                        world.getAllPlayers().forEach(p => {
+                            this.db.resetPlayer(p.id);
+                            p.sendMessage('§c[Quest System] Season progress has been reset by an admin.');
+                        });
+                        this.db.serverProgress.progress = {};
+                        this.db.serverProgress.objectiveProgress = {};
+                        this.db.serverProgress.completed = [];
+                        this.db.saveServerProgress();
+                        player.sendMessage('§a[Admin] All season progress reset.');
+                    }
+                    this.uiBackups(player);
+                });
+            });
     }
 }

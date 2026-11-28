@@ -4,7 +4,7 @@ export function stripFormatting(value = '') {
     return String(value).replace(/§./g, '').trim();
 }
 
-export function toPositiveInt(value, fallback = 1, max = 1000000000) {
+export function toPositiveInt(value, fallback = 1, max = Number.MAX_SAFE_INTEGER) {
     const parsed = Math.floor(Number(value));
     if (!Number.isFinite(parsed)) return fallback;
     return Math.max(0, Math.min(max, parsed));
@@ -46,9 +46,22 @@ export function normalizeObjective(objective, fallbackTask = null) {
 
 export function getObjectives(task) {
     if (Array.isArray(task?.objectives) && task.objectives.length > 0) {
-        return task.objectives.slice(0, CONFIG.MAX_OBJECTIVES).map(obj => normalizeObjective(obj, task));
+        return task.objectives.map(obj => normalizeObjective(obj, task));
     }
     return [normalizeObjective(null, task)];
+}
+
+export function getObjectiveWaypoint(objective, progress = 0) {
+    const point = objective.type === TYPES.WALK
+        ? objective.target?.[Math.floor(progress)]
+        : objective.type === TYPES.VISIT ? objective.target : null;
+    return point && [point.x, point.y, point.z].every(Number.isFinite) ? point : null;
+}
+
+export function getWaypointDirection(from, to) {
+    const angle = Math.atan2(to.x - from.x, from.z - to.z);
+    const index = (Math.round(angle / (Math.PI / 4)) + 8) % 8;
+    return ['N', 'NE', 'E', 'SE', 'S', 'SW', 'W', 'NW'][index];
 }
 
 export function parseObjectives(raw, fallbackType, fallbackTarget, fallbackReq) {
@@ -68,7 +81,6 @@ export function parseObjectives(raw, fallbackType, fallbackTarget, fallbackReq) 
             req: toPositiveInt(reqRaw, 1),
             label: labelParts.join('|').trim()
         }));
-        if (objectives.length >= CONFIG.MAX_OBJECTIVES) break;
     }
     return objectives.length > 0
         ? objectives
@@ -116,5 +128,5 @@ export function objectiveTitle(objective, index = 0) {
 }
 
 export function slugify(value = '') {
-    return stripFormatting(value).toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '').slice(0, 48) || 'all';
+    return stripFormatting(value).toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '') || 'all';
 }

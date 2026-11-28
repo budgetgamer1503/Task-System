@@ -1,4 +1,4 @@
-import { world, system, GameMode } from '@minecraft/server';
+import { world, system, Player } from '@minecraft/server';
 import { CONFIG } from './config.js';
 import { Database } from './database.js';
 import { AchievementManager } from './achievement_manager.js';
@@ -11,6 +11,7 @@ import { NpcManager } from './npc_manager.js';
 import { AdminUI } from './ui/admin_ui.js';
 import { PlayerUI } from './ui/player_ui.js';
 import { ShopUI } from './ui/shop_ui.js';
+import { isPlayerAdmin } from './ui/noticeboard_ui.js';
 
 let db;
 let questManager;
@@ -27,6 +28,11 @@ let shopUI;
 const uiRouter = {
     openAdminMenu: player => adminUI.openMenu(player),
     openPlayerLog: player => playerUI.openQuestLog(player),
+    openChapters: player => playerUI.uiQuestFolders(player),
+    openParty: player => playerUI.uiParty(player),
+    openBounties: player => playerUI.uiBounties(player),
+    openSettings: player => playerUI.uiSettings(player),
+    openMap: player => playerUI.uiLiveMap(player),
     openTask: (player, task, source = 'npc') => playerUI.uiTaskDetails(player, task, source),
     openFolder: (player, folder, allowNpcOnly = false) => playerUI.openFolder(player, folder, allowNpcOnly),
     openLeaderboard: (player, backTarget = 'player') => playerUI.openLeaderboard(player, backTarget),
@@ -34,8 +40,42 @@ const uiRouter = {
     openShopCategory: (player, category = null, fromNpc = true) => shopUI.openPlayerShop(player, category, fromNpc),
     openShopAdmin: player => shopUI.openAdminShop(player),
     openChains: player => playerUI.uiPlayerChains(player),
-    openAchievements: player => playerUI.uiAchievements(player)
+    openAchievements: player => playerUI.uiAchievements(player),
+    openAddAchievement: player => adminUI.uiAddAchievement(player),
+    openTab: (player, tabKey) => {
+        switch (tabKey) {
+            case 'player': playerUI.openQuestLog(player); break;
+            case 'quests': playerUI.uiQuestFolders(player); break;
+            case 'shop': shopUI.openPlayerShop(player); break;
+            case 'settings': playerUI.uiSettings(player); break;
+            case 'awards': playerUI.uiAchievements(player); break;
+            case 'map': playerUI.uiLiveMap(player); break;
+            case 'ranks':
+                if (db.serverProgress.worldRules?.enableLeaderboard === false && !isPlayerAdmin(player)) {
+                    player.sendMessage('§c[Quest System] Leaderboard is disabled by an Admin.');
+                    playerUI.openQuestLog(player);
+                } else {
+                    playerUI.openLeaderboard(player);
+                }
+                break;
+            case 'admin':
+                if (isPlayerAdmin(player)) adminUI.openMenu(player);
+                else {
+                    player.sendMessage('§c[Quest System] Admin mode requires Creative or the admin tag.');
+                    playerUI.openQuestLog(player);
+                }
+                break;
+        }
+    }
 };
+
+system.beforeEvents.startup.subscribe(({ itemComponentRegistry }) => {
+    itemComponentRegistry.registerCustomComponent('ads:open_quest_book', {
+        onUse({ source }) {
+            system.run(() => openMainMenu(source));
+        }
+    });
+});
 
 system.run(() => {
     console.log(`§a[QuestSystem] §eInitializing v${CONFIG.VERSION}...`);
@@ -53,7 +93,7 @@ system.run(() => {
     npcManager = new NpcManager(db);
 
     questManager = new QuestManager(db, achievementManager, chainManager, partyManager, bountyManager);
-    adminUI = new AdminUI(db, chainManager, npcManager, backupManager, uiRouter);
+    adminUI = new AdminUI(db, chainManager, npcManager, backupManager, achievementManager, uiRouter);
     playerUI = new PlayerUI(db, chainManager, achievementManager, partyManager, bountyManager, questManager, uiRouter);
     shopUI = new ShopUI(db, uiRouter);
 
@@ -61,18 +101,23 @@ system.run(() => {
     npcManager.start();
     questManager.start();
 
-    world.afterEvents.itemUse.subscribe(event => {
-        if (event.itemStack.typeId === CONFIG.ITEM_ID) openMainMenu(event.source);
+    system.afterEvents.scriptEventReceive.subscribe(event => {
+        if ((event.id === 'quest:menu' || event.id === 'quest:spatial') && event.sourceEntity instanceof Player) {
+            openMainMenu(event.sourceEntity);
+        }
     });
 
     console.log(`§a[QuestSystem] §ev${CONFIG.VERSION} Ready!`);
-    console.log('§7  Features: Chapters, Multi-Objectives, NPC Givers, Parties, Bounties, Backups');
+    console.log('§7  Features: Chapters, Multi-Objectives, NPC Givers, Parties, Bounties, Backups, Native Forms');
     console.log('§7  Objective Types: block, kill, gather, craft, place, fish, distance, effect, approach and more');
     console.log(`§7  Loaded: ${db.tasks.size} tasks, ${db.chains.size} chains, ${db.shop.size} shop items`);
 });
 
 function openMainMenu(player) {
-    const isAdmin = player.getGameMode() === GameMode.Creative || player.hasTag('admin');
-    if (isAdmin) adminUI.openMenu(player);
-    else system.run(() => playerUI.openQuestLog(player));
+    if (!player.isValid || !playerUI || !adminUI) return;
+    if (isPlayerAdmin(player)) {
+        adminUI.openMenu(player);
+    } else {
+        playerUI.openQuestLog(player);
+    }
 }

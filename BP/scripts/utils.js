@@ -1,3 +1,42 @@
+import { world } from '@minecraft/server';
+
+export function writeChunkedProperty(key, rawValue, chunkSize = 24000) {
+    const str = String(rawValue ?? '');
+    const prevCount = Number(world.getDynamicProperty(`${key}_chunks`)) || 0;
+    const chunks = Math.max(1, Math.ceil(str.length / chunkSize));
+    for (let i = 0; i < chunks; i++) {
+        world.setDynamicProperty(`${key}_chunk_${i}`, str.slice(i * chunkSize, (i + 1) * chunkSize));
+    }
+    for (let i = chunks; i < prevCount; i++) {
+        world.setDynamicProperty(`${key}_chunk_${i}`, undefined);
+    }
+    world.setDynamicProperty(`${key}_chunks`, chunks);
+    if (world.getDynamicProperty(key) !== undefined) {
+        world.setDynamicProperty(key, undefined);
+    }
+}
+
+export function readChunkedProperty(key) {
+    const count = Number(world.getDynamicProperty(`${key}_chunks`)) || 0;
+    if (count > 0) {
+        let out = '';
+        for (let i = 0; i < count; i++) {
+            out += world.getDynamicProperty(`${key}_chunk_${i}`) || '';
+        }
+        return out || undefined;
+    }
+    return world.getDynamicProperty(key);
+}
+
+export function deleteChunkedProperty(key) {
+    const count = Number(world.getDynamicProperty(`${key}_chunks`)) || 0;
+    for (let i = 0; i < count; i++) {
+        world.setDynamicProperty(`${key}_chunk_${i}`, undefined);
+    }
+    world.setDynamicProperty(`${key}_chunks`, undefined);
+    world.setDynamicProperty(key, undefined);
+}
+
 export function dist(a, b) {
     return Math.sqrt((a.x - b.x) ** 2 + (a.y - b.y) ** 2 + (a.z - b.z) ** 2);
 }

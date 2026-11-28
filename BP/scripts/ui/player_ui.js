@@ -1,8 +1,42 @@
 import { world, system } from '@minecraft/server';
-import { ActionFormData, MessageFormData, ModalFormData } from '@minecraft/server-ui';
-import { CONFIG, ACHIEVEMENTS } from '../config.js';
-import { getProgressBar, formatTime } from '../utils.js';
-import { getObjectives, getPrerequisites, prerequisitesMet, questFolder, taskOrder, folderOrder, objectiveTitle } from '../objective_utils.js';
+import { ModalFormData } from '@minecraft/server-ui';
+import { NoticeboardForm, isPlayerAdmin } from './noticeboard_ui.js';
+import { LiveMapUI } from './live_map_ui.js';
+import { ACHIEVEMENT_STATS } from '../achievement_manager.js';
+import { CONFIG, TYPES } from '../config.js';
+import { dist, getProgressBar, formatTime } from '../utils.js';
+import { getObjectives, getObjectiveWaypoint, getWaypointDirection, getPrerequisites, prerequisitesMet, questFolder, taskOrder, folderOrder, objectiveTitle } from '../objective_utils.js';
+
+const TYPE_ICONS = {
+    [TYPES.BLOCK]: 'textures/ui/quest_type_block',
+    [TYPES.KILL]: 'textures/ui/quest_type_kill',
+    [TYPES.VISIT]: 'textures/ui/quest_type_visit',
+    [TYPES.WALK]: 'textures/ui/quest_type_walk',
+    [TYPES.GATHER]: 'textures/ui/quest_type_gather',
+    [TYPES.LEVEL]: 'textures/ui/quest_type_level',
+    [TYPES.CRAFT]: 'textures/ui/quest_type_craft',
+    [TYPES.DEATH]: 'textures/ui/quest_type_death',
+    [TYPES.FISH]: 'textures/ui/quest_type_fish',
+    [TYPES.USE_ITEM]: 'textures/ui/quest_type_use_item',
+    [TYPES.PLACE]: 'textures/ui/quest_type_place',
+    [TYPES.DISTANCE]: 'textures/ui/quest_type_distance',
+    [TYPES.EFFECT]: 'textures/ui/quest_type_effect',
+    [TYPES.APPROACH]: 'textures/ui/quest_type_approach'
+};
+const PLAYER_SETTINGS = [
+    ['showHud', true, 'Show Quest HUD Overlay', 'Display the tracked quest on screen'],
+    ['autoTrack', true, 'Auto-Track New Quests', 'Pin newly progressed quests automatically'],
+    ['showWaypointDistance', true, 'Show Waypoint Distance', 'Show the distance to coordinate objectives'],
+    ['soundEffects', true, 'Quest Complete Sound Effects', 'Play sounds for progress and completion'],
+    ['shareLocation', false, 'Share Your Location', 'Show your position to other players. Admins can always see it.'],
+];
+
+export function questIcon(taskOrType) {
+    if (typeof taskOrType === 'string') return TYPE_ICONS[taskOrType] || 'textures/ui/quest_folder';
+    if (taskOrType?.icon && String(taskOrType.icon).startsWith('textures/ui/quest_')) return taskOrType.icon;
+    const primary = getObjectives(taskOrType)?.[0]?.type;
+    return TYPE_ICONS[primary] || 'textures/ui/quest_folder';
+}
 
 export class PlayerUI {
     constructor(db, chainMgr, achievementMgr, partyMgr, bountyMgr, questMgr, uiRouter) {
@@ -13,129 +47,220 @@ export class PlayerUI {
         this.bounties = bountyMgr;
         this.quests = questMgr;
         this.router = uiRouter;
+        this.liveMap = new LiveMapUI(db);
     }
 
+    _rememberName(player, data) {
+        if (player?.name && data && data.lastName !== player.name) {
+            data.lastName = player.name;
+            this.db.markDirty(player.id);
+        }
+    }
+
+    _rankSummary(playerId, data) {
+        const entries = Array.from(this.db.playerData.entries())
+            .sort((a, b) => (b[1].stats?.tasksCompleted || 0) - (a[1].stats?.tasksCompleted || 0) || (b[1].points || 0) - (a[1].points || 0));
+        const rankNum = entries.findIndex(([id]) => id === playerId) + 1;
+        const done = data.stats?.tasksCompleted || 0;
+        const tier = done >= 40 ? 'Master Explorer' : done >= 20 ? 'Veteran Ranger' : done >= 8 ? 'Pathfinder' : 'Adventurer';
+        return { rankNum: rankNum > 0 ? rankNum : 1, tier };
+    }
+
+    // -------------------------------------------------------------------------
+    // Player dashboard
+    // -------------------------------------------------------------------------
     openQuestLog(player) {
         const data = this.db.getPlayer(player.id);
-        const activeTasks = Array.from(this.db.tasks.values()).filter(task => task.active);
-        const visibleTasks = activeTasks.filter(task => !task.hidden || prerequisitesMet(data, task));
-        const available = visibleTasks.filter(task => prerequisitesMet(data, task) && !this.quests.isCompleted(player, task.id)).length;
-        const party = this.parties.getPartyForPlayer(player.id);
-        const activeBounties = this.bounties.active().length;
-        const achievementProgress = this.achievements.getProgress(player.id);
+        this._rememberName(player, data);
 
-        new ActionFormData()
-            .title('§6§lQUEST HUB')
-            .body(`§7A cleaner dashboard for every quest system.\n\n§dWallet: §f${data.points} points\n§aAvailable quests: §f${available}\n§eActive quests: §f${data.activeQuests.length}/${CONFIG.MAX_ACTIVE_QUESTS}\n§bParty: §f${party?.name || 'None'}\n§6Bounties: §f${activeBounties}\n§5Achievements: §f${achievementProgress.unlocked}/${achievementProgress.total}`)
-            .button('§e§lQuests & Chapters\n§7Browse organized quest folders', 'textures/ui/quest_folder')
-            .button(`§a§lActive Quests\n§7${data.activeQuests.length}/${CONFIG.MAX_ACTIVE_QUESTS} selected`, 'textures/ui/quest_dashboard')
-            .button('§6§lQuest Chains\n§7Story progression lines', 'textures/items/chain')
-            .button(`§b§lParty / Co-Op\n§7${party ? party.name : 'Create or join a party'}`, 'textures/ui/quest_party')
-            .button(`§c§lPlayer Bounties\n§7${activeBounties} currently available`, 'textures/ui/quest_bounty')
-            .button('§d§lAchievements\n§7View your achievement vault', 'textures/items/nether_star')
-            .button('§6§lQuest Shop\n§7Spend your quest points', 'textures/items/gold_ingot')
-            .button('§3§lLeaderboard\n§7Compare server progress', 'textures/items/spyglass')
-            .show(player).then(result => {
-                if (result.canceled) return;
-                system.run(() => {
-                    switch (result.selection) {
-                        case 0: this.uiQuestFolders(player); break;
-                        case 1: this.uiActiveQuests(player); break;
-                        case 2: this.uiPlayerChains(player); break;
-                        case 3: this.uiParty(player); break;
-                        case 4: this.uiBounties(player); break;
-                        case 5: this.uiAchievements(player); break;
-                        case 6: this.router.openShopPlayer(player); break;
-                        case 7: this.openLeaderboard(player); break;
-                    }
-                });
+        const activeTasks = Array.from(this.db.tasks.values()).filter(t => t.active);
+        const completedCount = activeTasks.filter(t => this.quests.isCompleted(player, t.id)).length;
+        const achProgress = this.achievements.getProgress(player.id);
+        const { rankNum, tier } = this._rankSummary(player.id, data);
+
+        const level = player.level ?? 0;
+        const xpEarned = player.xpEarnedAtCurrentLevel ?? 0;
+        const xpNeeded = player.totalXpNeededForNextLevel ?? 100;
+        const xpStep = xpNeeded > 0 ? Math.floor(20 * Math.max(0, Math.min(1, xpEarned / xpNeeded))) : 0;
+        const streak = data.streak?.currentStreak || 0;
+        const kills = data.stats?.kills || 0;
+        const blocksBroken = data.stats?.blocksBroken || 0;
+
+        const form = new NoticeboardForm(this.router, 'player')
+            .title('§6§lPLAYER MENU')
+            .playerProfile(player.getGameMode(), [
+                { text: player.name },
+                { text: `LVL ${level}` },
+                { text: `${xpEarned.toLocaleString()} / ${xpNeeded.toLocaleString()}` },
+                { text: '', icon: `textures/ui/progress/quest_profile_xp_${xpStep}` },
+                { text: `${completedCount} / ${activeTasks.length}` },
+                { text: `${data.points.toLocaleString()} Coins` },
+                { text: `#${rankNum} ${tier}` },
+                { text: `${streak} ${streak === 1 ? 'Day' : 'Days'}` },
+                { text: kills.toLocaleString() },
+                { text: blocksBroken.toLocaleString() },
+                { text: `${data.activeQuests.length} active • ${achProgress.unlocked}/${achProgress.total} awards` },
+            ])
+            .body(
+                `${player.name}  •  Level ${level}  •  XP ${xpEarned}/${xpNeeded}\n` +
+                `Quests ${completedCount}/${activeTasks.length}  •  ${data.activeQuests.length} active\n` +
+                `Rank #${rankNum} ${tier}  •  ${data.points} coins\n` +
+                `Awards ${achProgress.unlocked}/${achProgress.total}  •  ${streak}-day streak\n` +
+                `${kills} mob kills  •  ${blocksBroken} blocks mined`
+            )
+            .ctaButton('View Active Quests', 'textures/ui/quest_dashboard');
+
+        form.show(player).then(result => {
+            if (result.canceled) return;
+            system.run(() => {
+                if (result.selection === 0) this.uiActiveQuests(player);
             });
+        });
     }
 
+    // -------------------------------------------------------------------------
+    // SCREEN 2: QUEST MENU (Horizontal Filter Pills + Tracked Pill + Cards)
+    // -------------------------------------------------------------------------
     getChapterTasks(player, folder, allowNpcOnly = false) {
         const data = this.db.getPlayer(player.id);
         return Array.from(this.db.tasks.values())
-            .filter(task => task.active && questFolder(task) === folder)
-            .filter(task => allowNpcOnly || task.visibility !== 'npc')
-            .filter(task => task.visibility !== 'chain')
-            .filter(task => !task.hidden || prerequisitesMet(data, task))
+            .filter(task => {
+                if (!task.active || questFolder(task) !== folder) return false;
+                if (task.npcOnly && !allowNpcOnly) return false;
+                return !task.hidden || prerequisitesMet(data, task);
+            })
             .sort((a, b) => taskOrder(a) - taskOrder(b) || a.name.localeCompare(b.name));
     }
 
-    uiQuestFolders(player) {
+    uiQuestFolders(player, filter = 'chapters') {
         const data = this.db.getPlayer(player.id);
-        const groups = new Map();
-        for (const task of this.db.tasks.values()) {
-            if (!task.active || task.visibility === 'npc' || task.visibility === 'chain') continue;
-            if (task.hidden && !prerequisitesMet(data, task)) continue;
-            const folder = questFolder(task);
-            if (!groups.has(folder)) groups.set(folder, []);
-            groups.get(folder).push(task);
+        const allTasks = Array.from(this.db.tasks.values()).filter(t => t.active && !t.npcOnly && (!t.hidden || prerequisitesMet(data, t)));
+        const folderNames = Array.from(new Set(allTasks.map(questFolder))).sort((a, b) => folderOrder(a) - folderOrder(b) || a.localeCompare(b));
+        const tracked = this.db.tasks.get(data.tracked);
+
+        const form = new NoticeboardForm(this.router, 'quests')
+            .title('§e§lQUEST MENU')
+            .pill('Chapters', filter === 'chapters')
+            .pill('Daily', filter === 'daily')
+            .pill('Active', false)
+            .pill('Chains', false)
+            .pill('Done', filter === 'completed')
+            .badge(tracked?.active ? '1 Pinned' : 'No Quest Pinned', 'textures/ui/quest_pushpin');
+
+        const items = [];
+        if (filter === 'daily' || filter === 'completed') {
+            const list = allTasks
+                .filter(t => filter === 'daily' ? t.repeatable : data.everCompleted.includes(t.id) || this.quests.isCompleted(player, t.id))
+                .sort((a, b) => taskOrder(a) - taskOrder(b) || a.name.localeCompare(b.name));
+            list.forEach(task => {
+                this._addQuestCard(form, player, data, task);
+                items.push({ kind: 'task', task });
+            });
+            if (!list.length) {
+                form.button(`§0§lNo ${filter} quests available yet\n§8Check Chapters or ask an Admin to add ${filter} quests.`, 'textures/ui/quest_folder');
+                items.push({ kind: 'noop' });
+            }
+        } else {
+            folderNames.forEach(name => {
+                const tasks = this.getChapterTasks(player, name, false);
+                const completed = tasks.filter(t => this.quests.isCompleted(player, t.id)).length;
+                const unlocked = tasks.filter(t => prerequisitesMet(data, t) && !this.quests.isCompleted(player, t.id)).length;
+                form.questCard(`§0§l${name}\n§8${completed}/${tasks.length} completed  •  ${unlocked} available`, 'textures/ui/quest_folder', completed === tasks.length ? 'completed' : 'open');
+                items.push({ kind: 'folder', name });
+            });
+            form.button(`§0§lCo-Op Party Quests\n§8${this.parties.getPartyForPlayer(player.id) ? 'View party quests & members' : 'Create or join a co-op party'}`, 'textures/ui/quest_party');
+            items.push({ kind: 'party' });
+            form.button(`§0§lPlayer Bounties\n§8${this.bounties.active().length} active player contracts`, 'textures/ui/quest_bounty');
+            items.push({ kind: 'bounties' });
         }
-        const folders = Array.from(groups.entries()).sort((a, b) => {
-            const aOrder = Math.min(...a[1].map(folderOrder));
-            const bOrder = Math.min(...b[1].map(folderOrder));
-            return aOrder - bOrder || a[0].localeCompare(b[0]);
-        });
-        const form = new ActionFormData().title('§e§lQUEST CHAPTERS');
-        form.body('§7Choose a chapter instead of searching through one giant quest list.');
-        folders.forEach(([name, tasks]) => {
-            const completed = tasks.filter(task => this.quests.isCompleted(player, task.id)).length;
-            const unlocked = tasks.filter(task => prerequisitesMet(data, task)).length;
-            form.button(`§f§l${name}\n§7${completed}/${tasks.length} complete • ${unlocked} unlocked`, 'textures/ui/quest_folder');
-        });
-        form.button('§8Back', 'textures/ui/quest_back');
+
         form.show(player).then(result => {
             if (result.canceled) return;
             system.run(() => {
-                if (result.selection === folders.length) this.openQuestLog(player);
-                else this.openFolder(player, folders[result.selection][0]);
+                switch (result.selection) {
+                    case 0: this.uiQuestFolders(player, 'chapters'); break;
+                    case 1: this.uiQuestFolders(player, 'daily'); break;
+                    case 2: this.uiActiveQuests(player); break;
+                    case 3: this.uiPlayerChains(player); break;
+                    case 4: this.uiQuestFolders(player, 'completed'); break;
+                    default: {
+                        const entry = items[result.selection - 5];
+                        if (!entry || entry.kind === 'noop') return;
+                        if (entry.kind === 'folder') this.openFolder(player, entry.name, false);
+                        else if (entry.kind === 'party') this.uiParty(player);
+                        else if (entry.kind === 'bounties') this.uiBounties(player);
+                        else this.uiTaskDetails(player, entry.task, filter);
+                    }
+                }
             });
         });
     }
 
+    _addQuestCard(form, player, data, task) {
+        const locked = !prerequisitesMet(data, task);
+        const completed = this.quests.isCompleted(player, task.id);
+        const cooldownEnd = data.repeatCooldowns[task.id];
+        const onCooldown = cooldownEnd && Date.now() < cooldownEnd;
+        const objectives = getObjectives(task);
+        const values = this.quests.getObjectiveValues(player, task);
+        const finished = objectives.filter((obj, idx) => (values[idx] || 0) >= obj.req).length;
+        const primaryVal = Math.floor(Math.min(objectives[0]?.req || 0, values[0] || 0));
+        const primaryReq = objectives[0]?.req || 1;
+        const prog = objectives.length > 1 ? `${finished}/${objectives.length} steps` : `${primaryVal} / ${primaryReq}`;
+        const desc = task.desc ? (task.desc.length > 52 ? `${task.desc.slice(0, 49)}...` : task.desc) : questFolder(task);
+        const state = onCooldown ? 'cooldown' : completed ? 'completed' : locked ? 'locked' : data.tracked === task.id ? 'pinned' : 'open';
+        const points = task.rewards?.points ?? task.points ?? 0;
+        const progress = onCooldown ? formatTime(Math.ceil((cooldownEnd - Date.now()) / 1000)) : prog;
+        form.questCard(`§0§l${task.name}\n§8${desc}\n§8${progress}  •  §6+${points} Coins`, questIcon(task), state);
+    }
+
     openFolder(player, folder, allowNpcOnly = false) {
-        const tasks = this.getChapterTasks(player, folder, allowNpcOnly);
         const data = this.db.getPlayer(player.id);
-        const form = new ActionFormData().title(`§e§l${folder}`);
-        form.body(`§7${tasks.length} quests in this chapter. Select a quest for objectives, rewards and tracking.`);
-        tasks.forEach(task => {
-            const completed = this.quests.isCompleted(player, task.id);
-            const locked = !prerequisitesMet(data, task);
-            const active = data.activeQuests.includes(task.id);
-            const values = this.quests.getObjectiveValues(player, task);
-            const objectives = getObjectives(task);
-            const finishedObjectives = values.filter((value, index) => value >= objectives[index].req).length;
-            let prefix = '§e○';
-            let icon = 'textures/items/paper';
-            if (locked) { prefix = '§8🔒'; icon = 'textures/items/chain'; }
-            else if (completed) { prefix = '§a✔'; icon = 'textures/items/emerald'; }
-            else if (active) { prefix = '§b▶'; icon = 'textures/items/spyglass'; }
-            const scope = task.scope === 'party' ? ' §b[CO-OP]' : task.scope === 'server' ? ' §d[SERVER]' : '';
-            form.button(`${prefix} §f${task.name}${scope}\n§7${finishedObjectives}/${objectives.length} objectives • §d${task.points || 0} pts`, icon);
-        });
-        form.button('§8Back to Chapters', 'textures/ui/quest_back');
+        const tasks = this.getChapterTasks(player, folder, allowNpcOnly);
+        const form = new NoticeboardForm(this.router, 'quests')
+            .title(`§e§lQUEST CHAPTER: ${folder}`)
+            .pill('Chapters', false)
+            .pill('Active', false)
+            .badge(`${tasks.length} Quests`, 'textures/ui/quest_folder');
+
+        tasks.forEach(task => this._addQuestCard(form, player, data, task));
+        form.button('§0§lBack to Quest Menu', 'textures/ui/quest_back');
+
         form.show(player).then(result => {
             if (result.canceled) return;
             system.run(() => {
-                if (result.selection === tasks.length) this.uiQuestFolders(player);
-                else this.uiTaskDetails(player, tasks[result.selection], allowNpcOnly ? 'npc' : 'folder');
+                if (result.selection === 0) this.uiQuestFolders(player, 'chapters');
+                else if (result.selection === 1) this.uiActiveQuests(player);
+                else if (result.selection === tasks.length + 2) this.uiQuestFolders(player, 'chapters');
+                else this.uiTaskDetails(player, tasks[result.selection - 2], 'folder');
             });
         });
     }
 
     uiActiveQuests(player) {
         const data = this.db.getPlayer(player.id);
-        const tasks = data.activeQuests.map(id => this.db.tasks.get(id)).filter(Boolean);
-        const form = new ActionFormData().title('§a§lACTIVE QUESTS');
-        form.body(`§7You can actively select up to ${CONFIG.MAX_ACTIVE_QUESTS} manual-start quests. Legacy automatic quests continue working normally.`);
-        tasks.forEach(task => form.button(`§f${task.name}\n§7${questFolder(task)} • ${task.scope}`, 'textures/items/spyglass'));
-        form.button('§8Back', 'textures/ui/quest_back');
+        const tasks = data.activeQuests
+            .map(id => this.db.tasks.get(id))
+            .filter(task => task?.active && !this.quests.isCompleted(player, task.id));
+        const form = new NoticeboardForm(this.router, 'quests')
+            .title('§a§lACTIVE QUESTS')
+            .pill('Chapters', false)
+            .pill('Active', true)
+            .badge(`${tasks.length} Active (Unlimited)`, 'textures/ui/quest_dashboard');
+
+        tasks.forEach(task => this._addQuestCard(form, player, data, task));
+        if (!tasks.length) {
+            form.button('§0§lNo manual quests started yet\n§8Start any quest from Quest Menu Chapters.', 'textures/ui/quest_folder');
+        }
+        form.button('§0§lBack', 'textures/ui/quest_back');
+
         form.show(player).then(result => {
             if (result.canceled) return;
             system.run(() => {
-                if (result.selection === tasks.length) this.openQuestLog(player);
-                else this.uiTaskDetails(player, tasks[result.selection], 'active');
+                if (result.selection === 0) this.uiQuestFolders(player, 'chapters');
+                else if (result.selection === 1) this.uiActiveQuests(player);
+                else if (!tasks.length || result.selection === tasks.length + 2) this.openQuestLog(player);
+                else this.uiTaskDetails(player, tasks[result.selection - 2], 'active');
             });
         });
     }
@@ -151,36 +276,36 @@ export class PlayerUI {
         const values = this.quests.getObjectiveValues(player, task);
         const prerequisites = getPrerequisites(task);
 
-        let body = `§7${task.desc || 'No description.'}\n\n§6Chapter: §f${questFolder(task)}\n§6Scope: §f${task.scope || 'player'}\n§6Reward: §d${task.points || 0} points\n`;
-        if (task.repeatable) body += `§6Repeatable: §fYes (${formatTime(Number(task.cooldownSec ?? 0))})\n`;
-        if (task.deadline) body += `§cTime remaining: §f${formatTime(Math.max(0, Math.ceil((task.deadline - Date.now()) / 1000)))}\n`;
+        let body = `§0${task.desc || 'No description.'}\n\n§6Chapter: §0${questFolder(task)}  §8|  §6Scope: §0${task.scope || 'player'}\n§6Reward: §2+${task.rewards?.points ?? task.points ?? 0} Coins\n`;
+        if (task.repeatable) body += `§6Repeatable: §0Yes (${formatTime(Number(task.cooldownSec ?? 0))})\n`;
+        if (task.deadline) body += `§4Time Remaining: §0${formatTime(Math.max(0, Math.ceil((task.deadline - Date.now()) / 1000)))}\n`;
         if (prerequisites.length) {
-            body += '\n§ePrerequisites:\n';
-            prerequisites.forEach(id => body += `${data.completed.includes(id) ? '§a✔' : '§c✖'} §f${this.db.tasks.get(id)?.name || id}\n`);
+            body += '\n§6Prerequisites:\n';
+            prerequisites.forEach(id => body += `${data.completed.includes(id) ? '§2✔' : '§4✖'} §0${this.db.tasks.get(id)?.name || id}\n`);
         }
-        body += '\n§eObjectives:\n';
+        body += '\n§6Objectives:\n';
         objectives.forEach((objective, index) => {
             const current = Math.min(objective.req, values[index] || 0);
-            body += `${current >= objective.req ? '§a✔' : '§7○'} §f${objectiveTitle(objective, index)}\n   ${getProgressBar(current, objective.req, 10)} §f${Math.floor(current)}/${objective.req}\n`;
+            body += `${current >= objective.req ? '§2✔' : '§8○'} §0${objectiveTitle(objective, index)}\n   ${getProgressBar(current, objective.req, 10)} §0${Math.floor(current)}/${objective.req}\n`;
         });
-        if (locked) body += '\n§cThis quest is locked until every prerequisite is complete.';
-        else if (onCooldown) body += `\n§cCooldown: ${formatTime(Math.ceil((cooldownEnd - Date.now()) / 1000))}`;
-        else if (completed) body += '\n§aQuest completed.';
-        else if (task.manualStart && !accepted) body += `\n§eSelect Start Quest to add it to your ${CONFIG.MAX_ACTIVE_QUESTS}-quest active list.`;
+        if (locked) body += '\n§4Locked until all prerequisites are complete.';
+        else if (onCooldown) body += `\n§4Cooldown: ${formatTime(Math.ceil((cooldownEnd - Date.now()) / 1000))}`;
+        else if (completed) body += '\n§2Quest completed!';
+        else if (task.manualStart && !accepted) body += '\n§6Press Start Quest to begin tracking progress.';
 
-        const form = new ActionFormData().title(`§6§l${task.name}`).body(body);
+        const form = new NoticeboardForm(this.router, source === 'map' ? 'map' : 'quests').title(`§e§l${task.name}`).body(body);
         const actions = [];
         if (!completed && !locked && !onCooldown && task.manualStart) {
             if (accepted) {
-                form.button('§cAbandon Active Quest\n§7Progress is kept', 'textures/ui/quest_close');
+                form.button('§4Abandon Quest\n§8Saved progress is kept', 'textures/ui/quest_close');
                 actions.push('abandon');
             } else {
-                form.button('§aStart Quest\n§7Add to active quest list', 'textures/ui/quest_dashboard');
+                form.ctaButton('Start Quest\n§fBegin tracking immediately', 'textures/ui/quest_dashboard');
                 actions.push('accept');
             }
         }
         if (!completed && !locked && !onCooldown && (!task.manualStart || accepted)) {
-            form.button(data.tracked === task.id ? '§cStop HUD Tracking' : '§bTrack on HUD', 'textures/items/spyglass');
+            form.button(data.tracked === task.id ? '§4Unpin from HUD' : '§0§lTrack on HUD & Compass', 'textures/ui/quest_map');
             actions.push('track');
         }
         form.button('§8Back', 'textures/ui/quest_back');
@@ -191,57 +316,325 @@ export class PlayerUI {
             system.run(() => {
                 const action = actions[result.selection];
                 if (action === 'accept') {
-                    if (data.activeQuests.length >= CONFIG.MAX_ACTIVE_QUESTS) {
-                        player.sendMessage(`§c[Quest System] You already have ${CONFIG.MAX_ACTIVE_QUESTS} active quests.`);
-                    } else if (!data.activeQuests.includes(task.id)) {
+                    if (!data.activeQuests.includes(task.id)) {
                         data.activeQuests.push(task.id);
+                        if (!data.tracked && data.settings?.autoTrack !== false) {
+                            data.tracked = task.id;
+                            delete data.waypoint;
+                        }
                         this.db.savePlayer(player.id);
                         player.sendMessage(`§a[Quest System] Started: §f${task.name}`);
                     }
                     this.uiTaskDetails(player, task, source);
                 } else if (action === 'abandon') {
                     data.activeQuests = data.activeQuests.filter(id => id !== task.id);
-                    if (data.tracked === task.id) data.tracked = null;
+                    if (data.tracked === task.id) {
+                        data.tracked = null;
+                        delete data.waypoint;
+                    }
                     this.db.savePlayer(player.id);
                     this.uiActiveQuests(player);
                 } else if (action === 'track') {
                     data.tracked = data.tracked === task.id ? null : task.id;
+                    delete data.waypoint;
                     this.db.savePlayer(player.id);
                     this.uiTaskDetails(player, task, source);
                 } else {
                     if (source === 'npc') this.openQuestLog(player);
                     else if (source === 'active') this.uiActiveQuests(player);
+                    else if (source === 'map') this.uiQuestMap(player);
+                    else if (source === 'daily' || source === 'completed') this.uiQuestFolders(player, source);
                     else this.openFolder(player, questFolder(task));
                 }
             });
         });
     }
 
+    // -------------------------------------------------------------------------
+    // SCREEN 3: SETTINGS
+    // -------------------------------------------------------------------------
+    uiSettings(player) {
+        const data = this.db.getPlayer(player.id);
+        const s = data.settings;
+
+        const form = new NoticeboardForm(this.router, 'settings')
+            .title('§a§lSETTINGS')
+            .body('Changes save automatically.');
+        for (const [key, defaultValue, title, description] of PLAYER_SETTINGS) {
+            form.toggleCard(`${title}\n${description}`, s[key] ?? defaultValue);
+        }
+        form.button('Reset Defaults\nRestore default preferences', 'textures/ui/quest_refresh')
+            .button('§8Back', 'textures/ui/quest_back')
+            .show(player).then(result => {
+                if (result.canceled) return;
+                system.run(() => {
+                    const preference = PLAYER_SETTINGS[result.selection];
+                    if (preference) {
+                        const [key, defaultValue] = preference;
+                        s[key] = !(s[key] ?? defaultValue);
+                    } else if (result.selection === PLAYER_SETTINGS.length) {
+                        for (const [key, defaultValue] of PLAYER_SETTINGS) s[key] = defaultValue;
+                    } else {
+                        this.openQuestLog(player);
+                        return;
+                    }
+                    this.db.savePlayer(player.id);
+                    if (data.settings.soundEffects !== false) player.runCommand('playsound random.click @s ~~~ 0.6 1.2');
+                    this.uiSettings(player);
+                });
+            });
+    }
+
+    // -------------------------------------------------------------------------
+    // SCREEN 4: ACHIEVEMENTS (Progress Card + Unlocked Parchment / Locked Dark)
+    // -------------------------------------------------------------------------
+    uiAchievements(player, filter = 'all') {
+        this.achievements.checkAll(player);
+        const list = this.achievements.getPlayerAchievements(player.id);
+        const progress = this.achievements.getProgress(player.id);
+        if (!progress.total) {
+            const canCreate = isPlayerAdmin(player);
+            const empty = new NoticeboardForm(this.router, 'awards')
+                .title('§d§lACHIEVEMENTS')
+                .body('§0§lNo achievements yet.');
+            if (canCreate) empty.ctaButton('Add Achievement', 'textures/ui/quest_awards');
+            empty.button('§0§lBack to Player', 'textures/ui/quest_back').show(player).then(result => {
+                if (result.canceled) return;
+                system.run(() => {
+                    if (canCreate && result.selection === 0) this.router.openAddAchievement(player);
+                    else this.openQuestLog(player);
+                });
+            });
+            return;
+        }
+        const visible = list.filter(a => {
+            if (filter === 'unlocked') return a.unlocked;
+            if (filter === 'locked') return !a.hidden && !a.unlocked;
+            return !a.hidden || a.unlocked;
+        });
+
+        const form = new NoticeboardForm(this.router, 'awards')
+            .title('§d§lACHIEVEMENTS')
+            .body(
+                `§0§lOverall Progress   §8${progress.unlocked} / ${progress.total} Unlocked — §6${progress.percent}%` +
+                (visible.length ? '' : '\n§8No achievements to show in this filter.')
+            )
+            .pill('All', filter === 'all')
+            .pill('Unlocked', filter === 'unlocked')
+            .pill('In Progress', filter === 'locked')
+            .badge(`${progress.unlocked} / ${progress.total}`, 'textures/ui/quest_awards');
+
+        visible.forEach(ach => {
+            const cur = Math.min(ach.progress || 0, ach.threshold);
+            const label = ach.unlocked
+                ? `§0§l${ach.name}\n§8${ach.description}  •  §2Completed`
+                : `§f§l${ach.name}  §7(${cur} / ${ach.threshold})\n§7${ach.description}`;
+            form.achCard(label, ach.unlocked ? 'textures/ui/quest_awards' : 'textures/ui/quest_lock', ach.unlocked);
+        });
+        form.button('§0§lBack', 'textures/ui/quest_back');
+
+        form.show(player).then(result => {
+            if (result.canceled) return;
+            system.run(() => {
+                if (result.selection === 0) this.uiAchievements(player, 'all');
+                else if (result.selection === 1) this.uiAchievements(player, 'unlocked');
+                else if (result.selection === 2) this.uiAchievements(player, 'locked');
+                else if (result.selection === visible.length + 3) this.openQuestLog(player);
+                else {
+                    const ach = visible[result.selection - 3];
+                    if (ach) {
+                        new NoticeboardForm(this.router, 'awards')
+                            .title(`§d§l${ach.name}`)
+                            .body(
+                                `§0${ach.description}\n\n` +
+                                `§6Milestone: §0${ACHIEVEMENT_STATS.find(([key]) => key === ach.stat)?.[1] ?? ach.stat}\n` +
+                                `§6Status: ${ach.unlocked ? '§2Completed' : `§6${Math.min(ach.progress || 0, ach.threshold)} / ${ach.threshold}`}\n` +
+                                `§6Reward: §2+${ach.points} Coins`
+                            )
+                            .button('§8Back to Achievements', 'textures/ui/quest_back')
+                            .show(player).then(result => {
+                                if (result.canceled) return;
+                                system.run(() => this.uiAchievements(player, filter));
+                            });
+                    }
+                }
+            });
+        });
+    }
+
+    // -------------------------------------------------------------------------
+    // SCREEN 5: QUEST MAP & WAYPOINTS
+    // -------------------------------------------------------------------------
+    uiLiveMap(player) {
+        this.liveMap.open(player, {
+            waypoints: () => this.uiQuestMap(player),
+            settings: () => this.uiSettings(player),
+            playerMenu: () => this.openQuestLog(player),
+        });
+    }
+
+    uiQuestMap(player, pinnedOnly = false) {
+        const data = this.db.getPlayer(player.id);
+        const loc = player.location;
+        const posStr = `You: X ${Math.round(loc.x)}  Y ${Math.round(loc.y)}  Z ${Math.round(loc.z)}`;
+        const waypoints = [];
+
+        this.db.tasks.forEach(task => {
+            if (!this.quests.isEligible(player, task)) return;
+            if (task.npcOnly && !data.activeQuests.includes(task.id) && data.tracked !== task.id) return;
+            if (pinnedOnly && data.tracked !== task.id) return;
+            const objectives = getObjectives(task);
+            const values = this.quests.getObjectiveValues(player, task);
+            const chosen = data.waypoint?.taskId === task.id ? data.waypoint.objectiveIndex : -1;
+            const fallback = objectives.findIndex((obj, index) => values[index] < obj.req);
+            const pinnedIndex = objectives[chosen] && values[chosen] < objectives[chosen].req && getObjectiveWaypoint(objectives[chosen], values[chosen])
+                ? chosen : fallback;
+
+            objectives.forEach((obj, index) => {
+                if (values[index] >= obj.req) return;
+                const point = getObjectiveWaypoint(obj, values[index]);
+                if (!point) return;
+                const pinned = data.tracked === task.id && index === pinnedIndex;
+                if (pinnedOnly && !pinned) return;
+                waypoints.push({ task, index, point, pinned, distance: dist(loc, point), direction: getWaypointDirection(loc, point) });
+            });
+        });
+        waypoints.sort((a, b) => Number(b.pinned) - Number(a.pinned) || a.distance - b.distance);
+
+        const form = new NoticeboardForm(this.router, 'map')
+            .title('§b§lQUEST WAYPOINTS')
+            .body(
+                `§0§lWAYPOINTS  §8—  ${posStr}\n` +
+                (waypoints.length ? '§8Choose a waypoint to show its direction on your HUD.' :
+                    pinnedOnly ? '§8No waypoint pinned. Browse the nearest waypoints to pin one.' :
+                    '§8No available waypoints. Start a quest with a Visit or Walk objective.')
+            )
+            .pill('Nearest', !pinnedOnly)
+            .pill('Pinned', pinnedOnly)
+            .badge(`${waypoints.length} Waypoints`, 'textures/ui/quest_map');
+
+        waypoints.forEach(wp => {
+            const { x, y, z } = wp.point;
+            form.questCard(
+                `§0§l${wp.task.name}\n§8X ${Math.round(x)}   Y ${Math.round(y)}   Z ${Math.round(z)}\n§2${wp.direction}  •  ${Math.round(wp.distance)}m away`,
+                `textures/ui/quest_compass_${wp.direction.toLowerCase()}`,
+                wp.pinned ? 'pinned' : 'waypoint'
+            );
+        });
+        form.button('§0§lOpen Quest Menu', 'textures/ui/quest_folder');
+        form.button('Open Live Map', 'textures/ui/quest_map');
+        form.button('§8Back', 'textures/ui/quest_back');
+
+        form.show(player).then(result => {
+            if (result.canceled) return;
+            system.run(() => {
+                if (result.selection === 0) this.uiQuestMap(player);
+                else if (result.selection === 1) this.uiQuestMap(player, true);
+                else if (result.selection === waypoints.length + 2) this.uiQuestFolders(player, 'chapters');
+                else if (result.selection === waypoints.length + 3) this.uiLiveMap(player);
+                else if (result.selection === waypoints.length + 4) this.openQuestLog(player);
+                else {
+                    const wp = waypoints[result.selection - 2];
+                    if (!wp || !this.quests.isEligible(player, wp.task)) {
+                        this.uiQuestMap(player, pinnedOnly);
+                        return;
+                    }
+                    if (wp.pinned) {
+                        data.tracked = null;
+                        delete data.waypoint;
+                    } else {
+                        data.tracked = wp.task.id;
+                        data.waypoint = { taskId: wp.task.id, objectiveIndex: wp.index };
+                        player.sendMessage(`§b[Quest Map] §fWaypoint pinned: §e${wp.task.name}`);
+                    }
+                    this.db.savePlayer(player.id);
+                    this.uiQuestMap(player, pinnedOnly);
+                }
+            });
+        });
+    }
+
+    // -------------------------------------------------------------------------
+    // SCREEN 6: LEADERBOARD
+    // -------------------------------------------------------------------------
+    openLeaderboard(player, backTarget = 'player', sortMode = 'quests') {
+        const nameLookup = new Map();
+        world.getAllPlayers().forEach(p => nameLookup.set(p.id, p.name));
+
+        const rows = Array.from(this.db.playerData.entries()).map(([id, d]) => ({
+            id,
+            name: nameLookup.get(id) || d.lastName || `Player ${id.slice(-4)}`,
+            quests: d.stats?.tasksCompleted || d.completed?.length || 0,
+            coins: d.points || 0,
+            pointsEarned: d.stats?.pointsEarned || 0
+        }));
+
+        rows.sort((a, b) => {
+            if (sortMode === 'coins') return b.coins - a.coins || b.quests - a.quests;
+            if (sortMode === 'level') return b.pointsEarned - a.pointsEarned || b.quests - a.quests;
+            return b.quests - a.quests || b.coins - a.coins;
+        });
+
+        const totalQuests = Array.from(this.db.tasks.values()).filter(t => t.active).length;
+        const myIndex = rows.findIndex(r => r.id === player.id);
+        const me = rows[myIndex] || { name: player.name, quests: 0, coins: 0 };
+        const myRank = myIndex >= 0 ? myIndex + 1 : rows.length + 1;
+
+        let body = `§0§lSTANDINGS\n§6YOU: §0#${myRank} — ${me.name} — §2${me.quests}/${totalQuests} Quests §8| §6${me.coins} Coins\n\n`;
+        rows.slice(0, 15).forEach((r, idx) => {
+            const c = idx === 0 ? '§6' : idx === 1 ? '§7' : idx === 2 ? '§c' : '§0';
+            body += `${c}#${idx + 1} §0${r.name}${r.id === player.id ? ' §2(YOU)' : ''}  §8—  §2${r.quests}/${totalQuests}  §8|  §6${r.coins} Coins\n`;
+        });
+        if (!rows.length) body += '§8No player standings recorded yet.';
+
+        new NoticeboardForm(this.router, 'ranks')
+            .title('§3§lLEADERBOARD')
+            .body(body)
+            .pill('Most Quests', sortMode === 'quests')
+            .pill('Richest Coins', sortMode === 'coins')
+            .pill('Total Score', sortMode === 'level')
+            .badge(`Rank #${myRank}`, 'textures/ui/quest_ranks')
+            .button('§8Back', 'textures/ui/quest_back')
+            .show(player).then(result => {
+                if (result.canceled) return;
+                system.run(() => {
+                    if (result.selection === 0) this.openLeaderboard(player, backTarget, 'quests');
+                    else if (result.selection === 1) this.openLeaderboard(player, backTarget, 'coins');
+                    else if (result.selection === 2) this.openLeaderboard(player, backTarget, 'level');
+                    else if (backTarget === 'admin' && isPlayerAdmin(player)) this.router.openAdminMenu(player);
+                    else this.openQuestLog(player);
+                });
+            });
+    }
+
+    // -------------------------------------------------------------------------
+    // CO-OP PARTY, BOUNTIES & CHAINS
+    // -------------------------------------------------------------------------
     uiParty(player) {
         const party = this.parties.getPartyForPlayer(player.id);
         if (!party) {
-            new ActionFormData()
+            new NoticeboardForm(this.router, 'quests')
                 .title('§b§lPARTY / CO-OP')
-                .body('§7Create a party or enter a six-character code. Party-scoped quests share objective progress between all members.')
-                .button('§aCreate Party', 'textures/ui/quest_party')
-                .button('§eJoin with Code', 'textures/items/name_tag')
+                .body('§0Join a party to share Co-Op quest progress and rewards.')
+                .ctaButton('Create Party', 'textures/ui/quest_party')
+                .button('§0§lJoin with Code', 'textures/ui/quest_multi')
                 .button('§8Back', 'textures/ui/quest_back')
                 .show(player).then(result => {
                     if (result.canceled) return;
                     system.run(() => {
                         if (result.selection === 0) this.uiCreateParty(player);
                         else if (result.selection === 1) this.uiJoinParty(player);
-                        else this.openQuestLog(player);
+                        else this.uiQuestFolders(player, 'chapters');
                     });
                 });
             return;
         }
-        const memberText = party.members.map(member => `${member.id === party.ownerId ? '§6★' : '§7•'} §f${member.name}`).join('\n');
-        new ActionFormData()
+        const memberNames = party.members.map(m => m.name).join(', ');
+        new NoticeboardForm(this.router, 'quests')
             .title(`§b§l${party.name}`)
-            .body(`§eJoin Code: §f§l${party.code}\n§7Share this code with teammates.\n\n§eMembers (${party.members.length}):\n${memberText}\n\n§aShared quests completed: §f${party.completed?.length || 0}`)
-            .button('§bView Co-Op Quests', 'textures/ui/quest_multi')
-            .button('§cLeave Party', 'textures/ui/quest_close')
+            .body(`§6Join Code: §0${party.code}\n§6Members (${party.members.length}): §0${memberNames}`)
+            .button('§0§lView Co-Op Quests', 'textures/ui/quest_multi')
+            .button('§4Leave Party', 'textures/ui/quest_close')
             .button('§8Back', 'textures/ui/quest_back')
             .show(player).then(result => {
                 if (result.canceled) return;
@@ -249,81 +642,76 @@ export class PlayerUI {
                     if (result.selection === 0) this.uiScopeQuests(player, 'party');
                     else if (result.selection === 1) {
                         this.parties.leave(player);
-                        player.sendMessage('§e[Quest System] You left the party.');
-                        this.openQuestLog(player);
-                    } else this.openQuestLog(player);
+                        player.sendMessage('§e[Party] Left your current party.');
+                        this.uiParty(player);
+                    } else this.uiQuestFolders(player, 'chapters');
                 });
             });
     }
 
     uiCreateParty(player) {
         new ModalFormData().title('Create Party')
-            .textField('Party name', 'Example: Dragon Hunters', { defaultValue: `${player.name}'s Party` })
+            .textField('Party name', `${player.name}'s Party`, { defaultValue: `${player.name}'s Party` })
             .show(player).then(result => {
                 if (result.canceled) return;
                 const party = this.parties.create(player, result.formValues[0]);
-                player.sendMessage(`§a[Quest System] Party created. Join code: §f${party.code}`);
+                player.sendMessage(`§a[Party] Created §f${party.name} §7(Code: §e${party.code}§7)`);
                 system.run(() => this.uiParty(player));
             });
     }
 
     uiJoinParty(player) {
         new ModalFormData().title('Join Party')
-            .textField('Six-character party code', 'ABC123')
+            .textField('6-character join code', 'ABC123')
             .show(player).then(result => {
                 if (result.canceled) return;
-                const joined = this.parties.join(player, result.formValues[0]);
-                player.sendMessage(joined.ok ? `§a[Quest System] Joined §f${joined.party.name}` : `§c[Quest System] ${joined.reason}`);
-                if (joined.ok) this.quests.syncSharedCompletions(player);
+                const res = this.parties.join(player, result.formValues[0]);
+                player.sendMessage(res.ok ? `§a[Party] Joined §f${res.party.name}` : `§c[Party] ${res.reason}`);
                 system.run(() => this.uiParty(player));
             });
     }
 
     uiScopeQuests(player, scope) {
-        const tasks = Array.from(this.db.tasks.values()).filter(task => task.active && task.scope === scope).sort((a, b) => taskOrder(a) - taskOrder(b));
-        const form = new ActionFormData().title(scope === 'party' ? '§b§lCO-OP QUESTS' : '§d§lSERVER QUESTS');
-        form.body(`§7${tasks.length} ${scope}-scoped quests share progress.`);
-        tasks.forEach(task => form.button(`§f${task.name}\n§7${questFolder(task)} • ${getObjectives(task).length} objectives`, 'textures/ui/quest_multi'));
+        const tasks = Array.from(this.db.tasks.values()).filter(t => t.active && t.scope === scope);
+        const data = this.db.getPlayer(player.id);
+        const form = new NoticeboardForm(this.router, 'quests')
+            .title(scope === 'party' ? '§b§lCO-OP QUESTS' : '§e§lSERVER QUESTS')
+            .body(tasks.length ? `§8Shared ${scope} quests (${tasks.length}).` : `§8No active ${scope} quests configured.`);
+        tasks.forEach(task => this._addQuestCard(form, player, data, task));
         form.button('§8Back', 'textures/ui/quest_back');
         form.show(player).then(result => {
             if (result.canceled) return;
             system.run(() => {
-                if (result.selection === tasks.length) this.uiParty(player);
-                else this.uiTaskDetails(player, tasks[result.selection], 'active');
+                if (result.selection === tasks.length) this.uiQuestFolders(player, 'chapters');
+                else this.uiTaskDetails(player, tasks[result.selection], scope);
             });
         });
     }
 
     getBountyObjectiveText(bounty) {
-        const labels = {
-            player_kill: 'Hunt player',
-            kill: 'Kill entity',
-            block: 'Break block',
-            place: 'Place block',
-            gather: 'Gather item'
-        };
-        const target = bounty.type === 'player_kill'
-            ? (bounty.targetName || bounty.target)
-            : bounty.target;
-        return `${labels[bounty.type] || bounty.type}: ${target}`;
+        if (bounty.type === 'player_kill') return `Eliminate player: ${bounty.targetName || bounty.target}`;
+        if (bounty.type === 'kill') return `Eliminate ${bounty.target}`;
+        if (bounty.type === 'block') return `Mine ${bounty.target}`;
+        return `${bounty.type}: ${bounty.target}`;
     }
 
     uiBounties(player) {
-        const bounties = this.bounties.active();
         const data = this.db.getPlayer(player.id);
-        const form = new ActionFormData().title('§c§lPLAYER BOUNTY BOARD');
-        form.body(`§7Any player can fund a public task from their own balance. The first eligible player to finish it receives the reward.\n\n§dYour balance: §f${data.points}`);
-        form.button('§aPost a New Bounty', 'textures/ui/quest_bounty');
+        const bounties = this.bounties.active();
+        const form = new NoticeboardForm(this.router, 'quests')
+            .title('§c§lPLAYER BOUNTIES')
+            .badge(`${data.points} Coins`, 'textures/ui/quest_bounty');
+        form.ctaButton('Post a New Bounty', 'textures/ui/quest_bounty');
         bounties.forEach(bounty => {
             const current = data.bountyProgress[bounty.id] || 0;
-            form.button(`§f${bounty.name}\n§7${this.getBountyObjectiveText(bounty)} ${current}/${bounty.req} • §d${bounty.reward} pts`, 'textures/ui/quest_bounty');
+            form.questCard(`§0§l${bounty.name}\n§8${this.getBountyObjectiveText(bounty)} (${current}/${bounty.req})  •  §6+${bounty.reward} Coins`, 'textures/ui/quest_bounty');
         });
         form.button('§8Back', 'textures/ui/quest_back');
         form.show(player).then(result => {
             if (result.canceled) return;
             system.run(() => {
                 if (result.selection === 0) this.uiCreateBounty(player);
-                else if (result.selection === bounties.length + 1) this.openQuestLog(player);
+                else if (result.selection === bounties.length + 1) this.uiQuestFolders(player, 'chapters');
                 else this.uiBountyDetails(player, bounties[result.selection - 1]);
             });
         });
@@ -331,33 +719,31 @@ export class PlayerUI {
 
     uiCreateBounty(player) {
         const types = [
-            { id: 'player_kill', title: '§cHunt a Player', desc: 'Reward the first eligible player who eliminates a chosen player.' },
-            { id: 'kill', title: '§6Kill an Entity', desc: 'Example: minecraft:skeleton' },
-            { id: 'block', title: '§eBreak Blocks', desc: 'Example: minecraft:stone' },
-            { id: 'place', title: '§aPlace Blocks', desc: 'Example: minecraft:oak_planks' },
-            { id: 'gather', title: '§bGather Items', desc: 'Example: minecraft:diamond' }
+            { key: 'player_kill', title: '§4Hunt Player', desc: 'Target an online player in PvP' },
+            { key: 'kill', title: '§cKill Mobs', desc: 'Hunt hostile mobs (e.g. minecraft:zombie)' },
+            { key: 'block', title: '§6Mine Blocks', desc: 'Break blocks (e.g. minecraft:diamond_ore)' }
         ];
-        const form = new ActionFormData().title('§c§lCHOOSE BOUNTY TYPE')
-            .body('§7Each bounty type now opens its own relevant setup screen.');
-        types.forEach(type => form.button(`${type.title}\n§7${type.desc}`, 'textures/ui/quest_bounty'));
+        const form = new NoticeboardForm(this.router, 'quests')
+            .title('§c§lCHOOSE BOUNTY TYPE')
+            .body('§8Select contract type.');
+        types.forEach(type => form.button(`${type.title}\n§8${type.desc}`, 'textures/ui/quest_bounty'));
         form.button('§8Back', 'textures/ui/quest_back');
         form.show(player).then(result => {
             if (result.canceled) return;
             system.run(() => {
                 if (result.selection === types.length) this.uiBounties(player);
-                else if (types[result.selection].id === 'player_kill') this.uiChooseBountyTargetPlayer(player);
-                else this.uiCreateStandardBounty(player, types[result.selection].id);
+                else if (types[result.selection].key === 'player_kill') this.uiChooseBountyTargetPlayer(player);
+                else this.uiCreateStandardBounty(player, types[result.selection].key);
             });
         });
     }
 
     uiChooseBountyTargetPlayer(player) {
-        const targets = world.getAllPlayers().filter(target => target.id !== player.id);
-        const form = new ActionFormData().title('§c§lCHOOSE TARGET PLAYER');
-        form.body(targets.length
-            ? '§7Choose the player who must be eliminated. The bounty remains active if they leave and later return.'
-            : '§cNo other players are online. A player-hunt bounty requires an online target during creation.');
-        targets.forEach(target => form.button(`§f${target.name}\n§7Post an elimination request`, 'textures/ui/quest_bounty'));
+        const targets = world.getAllPlayers().filter(p => p.id !== player.id);
+        const form = new NoticeboardForm(this.router, 'quests')
+            .title('§c§lCHOOSE TARGET PLAYER')
+            .body(targets.length ? '§8Select an online player.' : '§8No other players are online right now.');
+        targets.forEach(target => form.button(`§0§l${target.name}\n§8Post an elimination contract`, 'textures/ui/quest_bounty'));
         form.button('§8Back', 'textures/ui/quest_back');
         form.show(player).then(result => {
             if (result.canceled) return;
@@ -369,51 +755,38 @@ export class PlayerUI {
     }
 
     uiCreatePlayerKillBounty(player, targetPlayer) {
-        const targetName = targetPlayer.name;
-        const targetId = targetPlayer.id;
+        const targetName = targetPlayer?.name || 'Player';
         new ModalFormData().title(`Player Hunt: ${targetName}`)
-            .textField('Bounty name', `Example: Hunt ${targetName}`, { defaultValue: `Hunt ${targetName}` })
-            .textField('Description', 'Why should this player be hunted?', { defaultValue: `Eliminate ${targetName}.` })
-            .textField('Funded reward points', '100', { defaultValue: '100' })
+            .textField('Bounty title', `Eliminate ${targetName}`, { defaultValue: `Eliminate ${targetName}` })
+            .textField('Description', 'Optional notes', { defaultValue: `Defeat ${targetName} in combat` })
+            .textField('Reward coins (deducted from your balance)', '50', { defaultValue: '50' })
             .show(player).then(result => {
                 if (result.canceled) return;
                 const [name, desc, reward] = result.formValues;
-                const created = this.bounties.create(player, {
-                    name,
-                    desc,
-                    type: 'player_kill',
-                    target: targetName,
-                    targetName,
-                    targetId,
-                    req: 1,
-                    reward
+                const res = this.bounties.create(player, {
+                    name, desc, type: 'player_kill',
+                    target: targetName, targetId: targetPlayer?.id || null, targetName, req: 1, reward
                 });
-                player.sendMessage(created.ok
-                    ? `§a[Bounty] Posted a player-hunt request for §f${targetName}§a.`
-                    : `§c[Bounty] ${created.reason}`);
+                player.sendMessage(res.ok ? `§a[Bounty] Posted: §f${res.bounty.name}` : `§c[Bounty] ${res.reason}`);
                 system.run(() => this.uiBounties(player));
             });
     }
 
     uiCreateStandardBounty(player, type) {
-        const settings = {
-            kill: { title: 'Kill Entity Bounty', target: 'Entity identifier', placeholder: 'minecraft:skeleton', example: 'Skeleton Cleanup' },
-            block: { title: 'Break Block Bounty', target: 'Block identifier', placeholder: 'minecraft:stone', example: 'Mining Contract' },
-            place: { title: 'Place Block Bounty', target: 'Block identifier', placeholder: 'minecraft:oak_planks', example: 'Builder Contract' },
-            gather: { title: 'Gather Item Bounty', target: 'Item identifier', placeholder: 'minecraft:diamond', example: 'Resource Request' }
-        }[type];
-        if (!settings) return this.uiCreateBounty(player);
+        const settings = type === 'kill'
+            ? { title: 'Post Mob Kill Bounty', defaultName: 'Zombie Purge', targetPlaceholder: 'minecraft:zombie', defaultTarget: 'minecraft:zombie' }
+            : { title: 'Post Block Mining Bounty', defaultName: 'Ore Rush', targetPlaceholder: 'minecraft:diamond_ore', defaultTarget: 'minecraft:diamond_ore' };
         new ModalFormData().title(settings.title)
-            .textField('Bounty name', `Example: ${settings.example}`)
-            .textField('Description', 'What should players do?')
-            .textField(settings.target, settings.placeholder)
-            .textField('Required quantity', '25', { defaultValue: '10' })
-            .textField('Funded reward points', '100', { defaultValue: '50' })
+            .textField('Bounty title', settings.defaultName, { defaultValue: settings.defaultName })
+            .textField('Description', 'Optional details', { defaultValue: '' })
+            .textField('Target ID', settings.targetPlaceholder, { defaultValue: settings.defaultTarget })
+            .textField('Required count', '10', { defaultValue: '10' })
+            .textField('Reward coins (deducted from your balance)', '50', { defaultValue: '50' })
             .show(player).then(result => {
                 if (result.canceled) return;
                 const [name, desc, target, req, reward] = result.formValues;
-                const created = this.bounties.create(player, { name, desc, type, target, req, reward });
-                player.sendMessage(created.ok ? `§a[Bounty] Posted §f${created.bounty.name}` : `§c[Bounty] ${created.reason}`);
+                const res = this.bounties.create(player, { name, desc, type, target, req, reward });
+                player.sendMessage(res.ok ? `§a[Bounty] Posted: §f${res.bounty.name}` : `§c[Bounty] ${res.reason}`);
                 system.run(() => this.uiBounties(player));
             });
     }
@@ -421,19 +794,17 @@ export class PlayerUI {
     uiBountyDetails(player, bounty) {
         const data = this.db.getPlayer(player.id);
         const current = data.bountyProgress[bounty.id] || 0;
-        const extraWarning = bounty.type === 'player_kill'
-            ? '\n\n§cPlayer Hunt: §7The funded reward is paid to the first eligible player who eliminates the target. The bounty creator cannot claim it.'
-            : '';
-        const form = new ActionFormData().title(`§c§l${bounty.name}`)
-            .body(`§7${bounty.desc || 'No description.'}\n\n§ePosted by: §f${bounty.creatorName}\n§eObjective: §f${this.getBountyObjectiveText(bounty)}\n§eProgress: §f${current}/${bounty.req}\n${getProgressBar(current, bounty.req)}\n§dReward: §f${bounty.reward} points${extraWarning}`);
-        if (bounty.creatorId === player.id) form.button('§cCancel and Refund', 'textures/ui/quest_close');
+        const form = new NoticeboardForm(this.router, 'quests')
+            .title(`§c§l${bounty.name}`)
+            .body(`§8Creator: §0${bounty.creatorName}\n§8Objective: §0${this.getBountyObjectiveText(bounty)}\n§8Progress: §0${current}/${bounty.req}\n§8Reward: §2+${bounty.reward} Coins\n\n§0${bounty.desc || ''}`);
+        if (bounty.creatorId === player.id) form.button('§4Cancel and Refund Coins', 'textures/ui/quest_close');
         form.button('§8Back', 'textures/ui/quest_back');
         form.show(player).then(result => {
             if (result.canceled) return;
             system.run(() => {
                 if (bounty.creatorId === player.id && result.selection === 0) {
                     this.bounties.cancel(player, bounty.id);
-                    player.sendMessage('§e[Bounty] Canceled and refunded.');
+                    player.sendMessage('§e[Bounty] Contract cancelled and coins refunded.');
                 }
                 this.uiBounties(player);
             });
@@ -441,85 +812,42 @@ export class PlayerUI {
     }
 
     uiPlayerChains(player) {
-        const chainProgresses = this.chains.getAllChainsForPlayer(player.id);
-        const form = new ActionFormData().title('§6§lQUEST CHAINS');
-        form.body(`§7Progress through ordered story lines. Completed chains: ${this.db.getPlayer(player.id).chainsCompleted.length}/${chainProgresses.length}`);
-        chainProgresses.forEach(progress => form.button(`${progress.isComplete ? '§a✔' : `§e${progress.percent}%`} §f${progress.chain.name}\n§7${progress.chain.arc} ${getProgressBar(progress.completed, progress.total, 8)} ${progress.completed}/${progress.total}`, progress.isComplete ? 'textures/items/emerald' : 'textures/items/chain'));
+        const progresses = this.chains.getAllChainsForPlayer(player.id);
+        const form = new NoticeboardForm(this.router, 'quests')
+            .title('§6§lQUEST CHAINS')
+            .badge(`${progresses.length} Chains`, 'textures/ui/quest_type_craft');
+        progresses.forEach(p => {
+            form.questCard(
+                `§0§l${p.chain.name}\n§8${p.chain.arc}  •  ${p.completed}/${p.total} complete (${p.percent}%)`,
+                p.isComplete ? 'textures/ui/quest_awards' : 'textures/ui/quest_type_craft',
+                p.isComplete ? 'completed' : 'open'
+            );
+        });
+        if (!progresses.length) form.button('§0§lNo quest chains configured yet', 'textures/ui/quest_type_craft');
         form.button('§8Back', 'textures/ui/quest_back');
         form.show(player).then(result => {
             if (result.canceled) return;
             system.run(() => {
-                if (result.selection === chainProgresses.length) this.openQuestLog(player);
-                else this.uiChainDetail(player, chainProgresses[result.selection]);
+                if (!progresses.length || result.selection === progresses.length) this.uiQuestFolders(player, 'chapters');
+                else this.uiChainDetail(player, progresses[result.selection]);
             });
         });
     }
 
     uiChainDetail(player, progress) {
+        const tasks = this.chains.getChainTasks(progress.chain.id);
         const data = this.db.getPlayer(player.id);
-        let body = `§7${progress.chain.description || 'No description.'}\n\n§6Arc: §f${progress.chain.arc}\n§6Progress: §f${progress.completed}/${progress.total}\n${getProgressBar(progress.completed, progress.total)}\n\n`;
-        progress.chain.quests.forEach((id, index) => {
-            const task = this.db.tasks.get(id);
-            body += `${data.completed.includes(id) ? '§a✔' : progress.currentQuestId === id ? '§e▶' : '§8○'} §7${index + 1}. §f${task?.name || id}\n`;
+        let body = `§0${progress.chain.description || ''}\n\n§6Arc: §0${progress.chain.arc}\n§6Progress: §0${progress.completed}/${progress.total}\n\n`;
+        tasks.forEach((task, index) => {
+            const done = data.completed.includes(task.id);
+            body += `${done ? '§2✔' : index === progress.currentQuestIndex ? '§6►' : '§8○'} §0${index + 1}. ${task.name}\n`;
         });
-        new ActionFormData().title(`§6§l${progress.chain.name}`).body(body)
+        new NoticeboardForm(this.router, 'quests')
+            .title(`§6§l${progress.chain.name}`)
+            .body(body)
             .button('§8Back', 'textures/ui/quest_back')
-            .show(player).then(() => system.run(() => this.uiPlayerChains(player)));
-    }
-
-    uiAchievements(player) {
-        const all = this.achievements.getPlayerAchievements(player.id);
-        const progress = this.achievements.getProgress(player.id);
-        const categories = {};
-        all.forEach(achievement => {
-            if (!categories[achievement.category]) categories[achievement.category] = [];
-            categories[achievement.category].push(achievement);
-        });
-        const names = Object.keys(categories).sort();
-        const form = new ActionFormData().title('§d§lACHIEVEMENT VAULT');
-        form.body(`§7Unlocked ${progress.unlocked}/${progress.total} (${progress.percent}%)\n${getProgressBar(progress.unlocked, progress.total)}`);
-        names.forEach(name => {
-            const unlocked = categories[name].filter(item => item.unlocked).length;
-            form.button(`§f${name}\n§7${unlocked}/${categories[name].length} unlocked`, 'textures/items/nether_star');
-        });
-        form.button('§8Back', 'textures/ui/quest_back');
-        form.show(player).then(result => {
-            if (result.canceled) return;
-            system.run(() => {
-                if (result.selection === names.length) this.openQuestLog(player);
-                else this.uiAchievementCategory(player, names[result.selection], categories[names[result.selection]]);
+            .show(player).then(result => {
+                if (!result.canceled) system.run(() => this.uiPlayerChains(player));
             });
-        });
-    }
-
-    uiAchievementCategory(player, category, achievements) {
-        let body = '';
-        achievements.forEach(item => {
-            if (item.unlocked) body += `§a✔ ${item.icon} §f${item.name}\n§7${item.description} §d+${item.points}\n\n`;
-            else if (item.hidden) body += '§8? Hidden Achievement\n\n';
-            else body += `§7○ ${item.icon} §f${item.name}\n§7${item.description}\n${getProgressBar(item.progress, item.threshold, 8)} ${item.progress}/${item.threshold}\n\n`;
-        });
-        new ActionFormData().title(`§d§l${category}`).body(body)
-            .button('§8Back', 'textures/ui/quest_back')
-            .show(player).then(() => system.run(() => this.uiAchievements(player)));
-    }
-
-    openLeaderboard(player, backTarget = 'player') {
-        const onlinePlayers = world.getAllPlayers();
-        const onlineNames = new Map(onlinePlayers.map(item => [item.id, item.name]));
-        onlinePlayers.forEach(item => this.db.getPlayer(item.id));
-        const entries = Array.from(this.db.playerData.entries()).map(([id, data], index) => ({
-            id, name: onlineNames.get(id) || `Saved Player ${index + 1}`,
-            online: onlineNames.has(id), points: data.points || 0,
-            tasks: data.stats?.tasksCompleted || 0, achievements: data.achievements?.length || 0,
-            streak: data.streak?.bestStreak || 0
-        })).sort((a, b) => b.points - a.points || b.tasks - a.tasks);
-        let body = '§7Top server questers\n\n';
-        entries.slice(0, 10).forEach((entry, index) => body += `${index < 3 ? ['§e#1', '§7#2', '§6#3'][index] : `§8#${index + 1}`} §f${entry.name}${entry.online ? ' §a●' : ' §8○'}\n   §d${entry.points} pts §7• ${entry.tasks} quests • ${entry.achievements}/${ACHIEVEMENTS.length} achievements\n`);
-        const myRank = entries.findIndex(entry => entry.id === player.id) + 1;
-        body += `\n§eYour rank: §f${myRank > 0 ? `#${myRank}` : 'Unranked'}`;
-        new ActionFormData().title('§3§lLEADERBOARD').body(body)
-            .button('§8Back', 'textures/ui/quest_back')
-            .show(player).then(() => system.run(() => backTarget === 'admin' ? this.router.openAdminMenu(player) : this.openQuestLog(player)));
     }
 }

@@ -1,3 +1,5 @@
 .bridge/
 builds/
 config.json
+deno.json
+tools/

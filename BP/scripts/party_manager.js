@@ -1,5 +1,6 @@
 import { world } from '@minecraft/server';
 import { CONFIG } from './config.js';
+import { writeChunkedProperty, readChunkedProperty } from './utils.js';
 
 export class PartyManager {
     constructor(db) {
@@ -9,13 +10,13 @@ export class PartyManager {
 
     load() {
         try {
-            const raw = world.getDynamicProperty(CONFIG.DB_KEY_PARTIES);
+            const raw = readChunkedProperty(CONFIG.DB_KEY_PARTIES);
             if (raw) JSON.parse(raw).forEach(party => this.parties.set(party.id, party));
         } catch (e) { console.warn('[QuestSystem] Party load error:', e); }
     }
 
     save() {
-        world.setDynamicProperty(CONFIG.DB_KEY_PARTIES, JSON.stringify(Array.from(this.parties.values())));
+        writeChunkedProperty(CONFIG.DB_KEY_PARTIES, JSON.stringify(Array.from(this.parties.values())), CONFIG.DB_CHUNK_SIZE);
     }
 
     makeCode() {
@@ -32,7 +33,7 @@ export class PartyManager {
         while (Array.from(this.parties.values()).some(p => p.code === code)) code = this.makeCode();
         const id = `party_${Date.now().toString(36)}`;
         const party = {
-            id, code, name: String(name || `${player.name}'s Party`).slice(0, 40),
+            id, code, name: String(name || `${player.name}'s Party`),
             ownerId: player.id,
             members: [{ id: player.id, name: player.name }],
             objectiveProgress: {}, completed: [], createdAt: Date.now()
